@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: trunk-rs/setup-trunk@v1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: frontend
+
+      - name: Build WASM UI
+        run: cd frontend && trunk build --release
+
+      - name: Go format check
+        run: test -z "$(gofmt -l *.go)"
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go tests
+        run: go test ./...
+
+      - name: Go staticcheck
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@latest
+          "$(go env GOPATH)/bin/staticcheck" ./...
+
+      - name: Rust check
+        run: cd frontend && cargo check --target wasm32-unknown-unknown

@@ -1,7 +1,26 @@
-
 # Beads / Dolt files (added by bd init)
 .dolt/
 *.db
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# Local runtime / dependencies
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Model weights (15 GB per model; fetch with the studio's Download button or `hf download`)
+models/*
+!models/README.md
+
+# Generated songs, logs, presets, exports
+runs/
+*.log
+
+# Build output and local binaries
+.kbserver
+/kingbalancemusic
+frontend/target/
+frontend/dist/
