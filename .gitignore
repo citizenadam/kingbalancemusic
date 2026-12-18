@@ -1,4 +1,5 @@
-# Beads / Dolt files (added by bd init)
+# Beads / Dolt local state (not part of the project)
+.beads/
 .dolt/
 *.db
 .beads-credential-key
