@@ -20,7 +20,11 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
-      - uses: trunk-rs/setup-trunk@v1
+      - name: Install trunk
+        run: |
+          curl -fsSL https://github.com/trunk-rs/trunk/releases/latest/download/trunk-x86_64-unknown-linux-gnu.tar.gz \
+            | tar -xzf - -C "$HOME/.cargo/bin"
+          trunk --version
 
       - uses: Swatinem/rust-cache@v2
         with:
