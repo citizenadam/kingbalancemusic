@@ -23,8 +23,8 @@ single browser canvas (no HTML/CSS UI).
 ## Requirements
 
 - **NVIDIA GPU with CUDA only.** Tested on an RTX 3090 (24 GB). AMD/ROCm is not supported.
-- Linux, Go 1.24+, Rust with the `wasm32-unknown-unknown` target, [trunk](https://trunkrs.dev),
-  Python 3.12 with [uv](https://docs.astral.sh/uv/)
+- Linux. Build tools: **Go 1.24+** (builds the server), and the **Rust toolchain** (`cargo`/`rustup`) with the `wasm32-unknown-unknown` target plus [trunk](https://trunkrs.dev) (builds the WASM UI). Prebuilt binaries are not published, so both are needed from source.
+- Python 3.12 with [uv](https://docs.astral.sh/uv/) (inference runtime)
 - `ffmpeg` for MP3/FLAC export
 - Disk: **~15 GB per model** (~30 GB for both)
 
