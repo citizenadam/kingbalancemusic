@@ -79,9 +79,10 @@ Songs live on disk under `runs/jobs/<job-id>/` (`job.json` provenance, `run.log`
 ## Development
 
 ```bash
-make check     # go vet + go test + cargo check + staticcheck
-make ui        # rebuild the WASM UI
-make build     # rebuild the server binary (UI embedded)
+(cd frontend && trunk build --release)   # rebuild the WASM UI (also done by ./run.sh when stale)
+go build -o .kbserver .                 # rebuild the server (UI embedded)
+go vet ./... && go test ./... && staticcheck ./...
+(cd frontend && cargo check --target wasm32-unknown-unknown)
 ```
 
 Server flags: `-addr`, `-models` (comma-separated model directories), `-runs`, `-python`,
