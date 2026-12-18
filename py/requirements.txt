@@ -54,7 +54,7 @@ nvidia-nvtx==13.2.86
 nvidia-nvvm==13.2.86
 packaging==26.4
 psutil==7.2.2
-py3langid==0.3.0
+py3langid==0.4.0
 pycparser==3.12
 pydantic==2.14.4
 pydantic-core==2.50.5
