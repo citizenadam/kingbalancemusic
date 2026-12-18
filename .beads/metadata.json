@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "kingbalancemusic",
+  "project_id": "b4300514-edef-4fe1-8b92-d554dd78388a"
+}
