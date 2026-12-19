@@ -34,33 +34,33 @@ pub fn fmt_bytes(n: i64) -> String {
 
 pub fn stepper(ui: &mut Ui, job: &crate::api::Job) {
     let running = job.state == "running";
+    let finished = job.state != "queued" && job.state != "running";
     let elapsed = job.elapsed_seconds;
     let completed = job.load_seconds + job.lm_seconds + job.dit_seconds;
     let active_live = (elapsed - completed).max(0.0);
-    let items: [(&str, f64); 4] = [
+    let items: [(&str, f64); 3] = [
         ("Load", job.load_seconds),
         ("Tokens", job.lm_seconds),
         ("Audio", job.dit_seconds),
-        ("Done", if job.total_seconds > 0.0 { job.total_seconds } else { elapsed }),
     ];
     ui.horizontal_wrapped(|ui| {
         for (i, (name, secs)) in items.iter().enumerate() {
             let idx = i as i32 + 1;
             let is_active = running && job.stage_index == idx;
             let value = if is_active { secs + active_live } else { *secs };
-            let shown = if value > 0.0 {
+            let shown = if idx <= job.stage_index || is_active {
                 format!("{name} {}", fmt_secs(value))
-            } else if is_active || (running && idx <= job.stage_index) {
-                format!("{name} …")
             } else {
                 format!("{name} -")
             };
             let color = if idx <= job.stage_index { COL_ACCENT } else { COL_MUTED };
             ui.label(RichText::new(shown).small().color(color));
-            if i < items.len() - 1 {
-                ui.label(RichText::new("→").small().color(COL_MUTED));
-            }
+            ui.label(RichText::new("→").small().color(COL_MUTED));
         }
+        // Live clock: ticks while the job runs, settles on the final total.
+        let clock = if job.total_seconds > 0.0 { job.total_seconds } else { elapsed };
+        let color = if finished { COL_GREEN } else { COL_ACCENT };
+        ui.label(RichText::new(format!("⏱ {}", fmt_secs(clock))).small().color(color));
     });
 }
 

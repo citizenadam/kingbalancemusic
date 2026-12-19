@@ -1,7 +1,7 @@
 use egui::{pos2, Color32, Rect, RichText, Stroke, Ui};
 
 use super::jobs::{ellipsis, plan_diff_rows};
-use super::{fmt_clock, state_color, state_label, COL_ACCENT, COL_GREEN, COL_MUTED, COL_RED, THEME};
+use super::{fmt_clock, state_color, state_label, COL_ACCENT, COL_GREEN, COL_RED, THEME};
 use crate::api::{ClipMarkers, Job, JobDetail, RerenderRequest, Waveform};
 use crate::audio::AudioPlayer;
 
@@ -177,8 +177,6 @@ impl DetailView {
                     RichText::new(format!("{} · {:.0}s elapsed", job.stage_detail, job.elapsed_seconds)).small(),
                 ),
             );
-            ui.add_space(2.0);
-            phase_chart(ui, job);
         }
         if !job.error.is_empty() {
             ui.label(RichText::new(&job.error).small().color(COL_RED));
@@ -599,39 +597,6 @@ impl DetailView {
                 self.log_open = true;
             }
             ui.hyperlink_to("Open full log", format!("{base}/api/jobs/{}/log", job.id));
-        });
-    }
-}
-
-/// Small animated chart of the seconds each generation phase has taken.
-fn phase_chart(ui: &mut Ui, job: &Job) {
-    let total = if job.total_seconds > 0.0 { job.total_seconds } else { job.elapsed_seconds };
-    let phases: [(&str, f64, egui::Color32); 3] = [
-        ("LM", job.lm_seconds, COL_ACCENT),
-        ("DiT", job.dit_seconds, COL_GREEN),
-        ("Total", total, COL_MUTED),
-    ];
-    let max = phases.iter().map(|p| p.1).fold(1.0f64, f64::max);
-    let time = ui.input(|i| i.time);
-    let width = (ui.available_width() - 90.0).max(60.0);
-    for (name, secs, color) in phases {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(name).small().color(COL_MUTED));
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 9.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, 3.0, THEME.bg_elevated);
-            let mut bar = rect;
-            bar.set_width(rect.width() * (secs / max) as f32);
-            ui.painter().rect_filled(bar, 3.0, color);
-            if job.state == "running" && bar.width() > 2.0 {
-                let t = ((time * 0.6) % 1.0) as f32;
-                let mut shine = bar;
-                shine.set_width(bar.width() * 0.3);
-                let dx = (bar.width() - shine.width()) * t;
-                shine = shine.translate(egui::vec2(dx, 0.0));
-                ui.painter()
-                    .rect_filled(shine, 3.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 28));
-            }
-            ui.label(RichText::new(format!("{secs:.1}s")).small().monospace().color(COL_MUTED));
         });
     }
 }
