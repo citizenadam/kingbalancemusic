@@ -1,8 +1,7 @@
 # King Balance Studio
 
 Local web studio for the King Balance preview music models. The UI is Rust/egui compiled to
-WebAssembly (one canvas, no HTML/CSS UI) and the server is Rust (axum) - the same language on both
-sides, with Python only for the model runtime.
+WebAssembly and the server is Rust.
 
 ![King Balance Studio](docs/screenshots/studio.png)
 
