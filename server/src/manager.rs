@@ -251,20 +251,30 @@ fn validate_sampling(s: &Option<SamplingRequest>) -> Result<(), String> {
 
 pub fn sampling_arg(s: &Option<SamplingRequest>) -> String {
     let Some(s) = s else { return String::new() };
-    let mut raw: BTreeMap<&str, LMRecipe> = BTreeMap::new();
+    // The inference bridge expects the runtime's snake_case keys (top_k, top_p).
+    fn recipe_json(r: &LMRecipe) -> serde_json::Value {
+        json!({
+            "temperature": r.temperature,
+            "top_k": r.top_k,
+            "top_p": r.top_p,
+            "penalty": r.penalty,
+            "window": r.window,
+        })
+    }
+    let mut out = serde_json::Map::new();
     if let Some(r) = &s.plan {
-        raw.insert("plan", r.clone());
+        out.insert("plan".into(), recipe_json(r));
     }
     if let Some(r) = &s.abc {
-        raw.insert("abc", r.clone());
+        out.insert("abc".into(), recipe_json(r));
     }
     if let Some(r) = &s.music {
-        raw.insert("music", r.clone());
+        out.insert("music".into(), recipe_json(r));
     }
-    if raw.is_empty() {
+    if out.is_empty() {
         return String::new();
     }
-    serde_json::to_string(&raw).unwrap_or_default()
+    serde_json::to_string(&out).unwrap_or_default()
 }
 
 /// Legacy job.json files used snake_case field names.

@@ -458,7 +458,7 @@ impl GenerateView {
                         });
                 });
                 ui.label(THEME.muted(
-                    "Switching model reloads the LM, DiT and decoder: a minute or two of load time.",
+                    "Switching model reloads the LM, DiT and decoder: 1-2m load.",
                 ));
             }
             let selected = s
