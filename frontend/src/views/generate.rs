@@ -144,7 +144,9 @@ impl GenerateView {
         self.dit_seed = d.dit_seed;
         self.max_duration = d.max_duration;
         self.dit_steps = d.dit_steps;
-        self.context = d.context;
+        if (1024..=16384).contains(&d.context) {
+            self.context = d.context;
+        }
         if !d.dit_sampler.is_empty() {
             self.dit_sampler = d.dit_sampler.clone();
         }
@@ -200,7 +202,9 @@ impl GenerateView {
         if job.max_abc_tokens > 0 {
             self.max_abc_tokens = job.max_abc_tokens;
         }
-        self.context = job.context;
+        if (1024..=16384).contains(&job.context) {
+            self.context = job.context;
+        }
         self.shift_enabled = job.dit_shift.is_some();
         if let Some(v) = job.dit_shift {
             self.dit_shift = v;
@@ -269,7 +273,9 @@ impl GenerateView {
             self.use_abc = v;
         }
         if let Some(v) = req.context {
-            self.context = v;
+            if (1024..=16384).contains(&v) {
+                self.context = v;
+            }
         }
         self.shift_enabled = req.dit_shift.is_some();
         if let Some(v) = req.dit_shift {
@@ -360,7 +366,7 @@ impl GenerateView {
             negative_caption: self.negative_caption.clone(),
             reference_audio: self.reference_audio.clone(),
             loudness_target: self.loudness_enabled.then_some(self.loudness_target),
-            context: Some(self.context),
+            context: Some(self.context.clamp(1024, 16384)),
             max_duration: Some(self.max_duration),
             max_music_tokens: None,
             max_abc_tokens: Some(self.max_abc_tokens),
@@ -383,7 +389,7 @@ impl GenerateView {
             sampling: self.sampling(),
             max_duration: Some(self.max_duration),
             use_plan: Some(self.use_plan),
-            context: Some(self.context),
+            context: Some(self.context.clamp(1024, 16384)),
             model: self.model.clone(),
         }
     }
@@ -434,6 +440,10 @@ impl GenerateView {
             });
         });
         THEME.hairline(ui);
+
+        if let Some((ok, msg)) = &self.message {
+            message_banner(ui, *ok, msg);
+        }
 
         if let Some(s) = status {
             if s.models.len() > 1 {
@@ -611,12 +621,7 @@ impl GenerateView {
             }
         }
         if let Some((ok, msg)) = &self.message {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(msg).small().color(if *ok { COL_GREEN } else { COL_RED }),
-                )
-                .wrap(),
-            );
+            message_banner(ui, *ok, msg);
         }
 
         self.live_panel(ui, status, active);
@@ -998,4 +1003,20 @@ fn js_now_ms() -> u64 {
     {
         0
     }
+}
+
+/// Error/success banner shown at both ends of the rail so it is never missed.
+fn message_banner(ui: &mut Ui, ok: bool, msg: &str) {
+    let color = if ok { COL_GREEN } else { COL_RED };
+    egui::Frame::new()
+        .fill(if ok {
+            egui::Color32::TRANSPARENT
+        } else {
+            egui::Color32::from_rgba_unmultiplied(0xd9, 0x53, 0x4f, 22)
+        })
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(6, 3))
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(msg).small().color(color)).wrap());
+        });
 }

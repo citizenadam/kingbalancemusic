@@ -611,6 +611,10 @@ impl Manager {
             if job.model_path.is_empty() {
                 job.model_path = self.default_model.to_string_lossy().into_owned();
             }
+            // Legacy records never stored a context; the runtime used the 10240 default.
+            if !(1024..=16384).contains(&job.context) {
+                job.context = 10240;
+            }
             self.refresh_artifacts(&mut job);
             st.jobs.insert(job.id.clone(), job);
         }
@@ -1015,7 +1019,7 @@ impl Manager {
         }
         if let Some(v) = req.context {
             if !(1024..=16384).contains(&v) {
-                return Err("context must be between 1024 and 16384".into());
+                return Err(format!("context must be between 1024 and 16384 (got {v})"));
             }
             job.context = v;
         }
@@ -1113,7 +1117,7 @@ impl Manager {
         }
         if let Some(v) = req.context {
             if !(1024..=16384).contains(&v) {
-                return Err("context must be between 1024 and 16384".into());
+                return Err(format!("context must be between 1024 and 16384 (got {v})"));
             }
             job.context = v;
         }
