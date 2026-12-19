@@ -7,5 +7,5 @@ if [ ! -f frontend/dist/index.html ] || [ -n "$(find frontend/src frontend/index
   (cd frontend && trunk build --release)
 fi
 
-go build -o .kbserver .
-exec ./.kbserver "$@"
+cargo build --release --manifest-path server/Cargo.toml
+exec server/target/release/kingbalance-server "$@"

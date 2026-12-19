@@ -25,3 +25,4 @@ runs/
 /kingbalancemusic
 frontend/target/
 frontend/dist/
+server/target/

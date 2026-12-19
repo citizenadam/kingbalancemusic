@@ -13,7 +13,6 @@ need() {
 }
 
 need uv "https://docs.astral.sh/uv/getting-started/installation/"
-need go "https://go.dev/doc/install"
 need cargo "https://rustup.rs"
 
 if ! rustup target list --installed | grep -qx wasm32-unknown-unknown; then

@@ -1,8 +1,8 @@
 # King Balance Studio
 
-Local web studio for the King Balance preview music models: a Go backend supervises the
-Python inference runtime, and a Rust/egui UI compiled to WebAssembly renders everything in a
-single browser canvas (no HTML/CSS UI).
+Local web studio for the King Balance preview music models. The UI is Rust/egui compiled to
+WebAssembly (one canvas, no HTML/CSS UI) and the server is Rust (axum) - the same language on both
+sides, with Python only for the model runtime.
 
 ![King Balance Studio](docs/screenshots/studio.png)
 
@@ -23,7 +23,7 @@ single browser canvas (no HTML/CSS UI).
 ## Requirements
 
 - **NVIDIA GPU with CUDA only.** Tested on an RTX 3090 (24 GB). AMD/ROCm is not supported.
-- Linux. Build tools: **Go 1.24+** (builds the server), and the **Rust toolchain** (`cargo`/`rustup`) with the `wasm32-unknown-unknown` target plus [trunk](https://trunkrs.dev) (builds the WASM UI). Prebuilt binaries are not published, so both are needed from source.
+- Linux. Build tools: the **Rust toolchain** (`cargo`/`rustup`) with the `wasm32-unknown-unknown` target plus [trunk](https://trunkrs.dev) for the UI, and `cargo` for the server. Prebuilt binaries are on the GitHub releases page; building from source needs both.
 - Python 3.12 with [uv](https://docs.astral.sh/uv/) (inference runtime)
 - `ffmpeg` for MP3/FLAC export
 - Disk: **~15 GB per model** (~30 GB for both)
@@ -80,10 +80,13 @@ Songs live on disk under `runs/jobs/<job-id>/` (`job.json` provenance, `run.log`
 
 ```bash
 (cd frontend && trunk build --release)   # rebuild the WASM UI (also done by ./run.sh when stale)
-go build -o .kbserver .                 # rebuild the server (UI embedded)
-go vet ./... && go test ./... && staticcheck ./...
+cargo build --release --manifest-path server/Cargo.toml
+cargo fmt --manifest-path server/Cargo.toml --check
+cargo clippy --manifest-path server/Cargo.toml -- -D warnings
+cargo test --manifest-path server/Cargo.toml
 (cd frontend && cargo check --target wasm32-unknown-unknown)
 ```
 
-Server flags: `-addr`, `-models` (comma-separated model directories), `-runs`, `-python`,
-`-devices`.
+Releases: pushing a `v*` tag runs `.github/workflows/release.yml`, which builds the UI once and publishes Linux (first) and Windows archives on the GitHub release.
+
+Server flags: `-addr`, `-models` (comma-separated model directories), `-runs`, `-python`, `-devices`.

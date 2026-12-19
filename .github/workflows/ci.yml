@@ -11,14 +11,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: false
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: rustfmt
 
       - name: Install trunk
         run: |
@@ -28,24 +24,19 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: frontend
+          workspaces: |
+            frontend
+            server
 
       - name: Build WASM UI
         run: cd frontend && trunk build --release
 
-      - name: Go format check
-        run: test -z "$(gofmt -l *.go)"
-
-      - name: Go vet
-        run: go vet ./...
-
-      - name: Go tests
-        run: go test ./...
-
-      - name: Go staticcheck
+      - name: Rust checks (server)
         run: |
-          go install honnef.co/go/tools/cmd/staticcheck@latest
-          "$(go env GOPATH)/bin/staticcheck" ./...
+          cargo fmt --manifest-path server/Cargo.toml --check
+          cargo clippy --manifest-path server/Cargo.toml -- -D warnings
+          cargo test --manifest-path server/Cargo.toml
+          cargo build --release --manifest-path server/Cargo.toml
 
-      - name: Rust check
+      - name: Rust check (frontend)
         run: cd frontend && cargo check --target wasm32-unknown-unknown
