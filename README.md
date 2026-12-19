@@ -56,15 +56,12 @@ Both models are served when present; switching between them reloads the LM, DiT 
 
 ## Using the studio
 
-- **Generate rail**: style caption, structured lyrics (`[Verse 1]`-style tags; `[Instrumental]`
-  or empty for none), seed (`fixed` / `random` / `increment` + lock), duration cap, model selector.
-  `Advanced / Technical` exposes LM sampling, DiT & scheduler, conditioning and runtime flags.
-- **Two-stage**: generate a plan (BPM, key, meter, caption) first, edit it, then render audio.
-- **Songs table** + inspector: filter/sort/select, waveform (click to play from a point, A/B loop,
-  transport), provenance with a ✓ per executed field, plan diff, cached-token re-render,
-  WAV/MP3/FLAC export, run log, delete.
-- **Queue drawer**: pending/active jobs, cancellation, presets, copy-request JSON.
-- **GPU button**: pauses the queue and (after confirmation) stops the running job, so the app
+- **Generate**: style caption, structured lyrics (`[Verse 1]`-style tags; `[Instrumental]`
+  `Advanced / Technical` LM sampling, DiT & scheduler, conditioning and runtime flags.
+- **Promot**:(BPM, key, meter, caption) first.
+- **Songs table** + inspector: filter/sort/select, waveform , A/B loop,
+  WAV/MP3/FLAC export.
+- **GPU button**: pauses the queue and stops the running job, so the app
   holds zero GPU memory until resumed.
 
 Songs live on disk under `runs/jobs/<job-id>/` (`job.json` provenance, `run.log`,
@@ -81,7 +78,3 @@ cargo clippy --manifest-path server/Cargo.toml -- -D warnings
 cargo test --manifest-path server/Cargo.toml
 (cd frontend && cargo check --target wasm32-unknown-unknown)
 ```
-
-Releases: pushing a `v*` tag runs `.github/workflows/release.yml`, which builds the UI once and publishes Linux (first) and Windows archives on the GitHub release.
-
-Server flags: `-addr`, `-models` (comma-separated model directories), `-runs`, `-python`, `-devices`.
