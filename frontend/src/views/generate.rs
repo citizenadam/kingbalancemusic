@@ -870,7 +870,7 @@ impl GenerateView {
                 let job = &detail.job;
                 ui.label(RichText::new(&job.caption).small().color(COL_MUTED));
                 ui.add_space(2.0);
-                stepper(ui, job.stage_index, job.state == "running");
+                stepper(ui, job);
                 let frac = (job.stage_index as f32 / 4.0).clamp(0.0, 1.0);
                 ui.add(
                     egui::ProgressBar::new(frac).animate(job.state == "running").text(

@@ -169,6 +169,7 @@ pub struct Job {
     pub has_audio: bool,
     pub has_tokens: bool,
     pub has_plan: bool,
+    pub load_seconds: f64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

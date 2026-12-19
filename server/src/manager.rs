@@ -1885,6 +1885,10 @@ impl Manager {
             cur.stage = STAGE_SAMPLING.into();
             cur.stage_index = 2;
             cur.stage_detail = "Writing music tokens (BF16 looped LM)".into();
+            if let Ok(t) = DateTime::parse_from_rfc3339(&cur.started_at) {
+                cur.load_seconds =
+                    (Utc::now() - t.with_timezone(&Utc)).num_milliseconds() as f64 / 1000.0;
+            }
             changed = true;
         } else if let Some(mm) = re_lm_complete().captures(trimmed) {
             if let Some(v) = mm.get(1).and_then(|c| c.as_str().parse::<f64>().ok()) {

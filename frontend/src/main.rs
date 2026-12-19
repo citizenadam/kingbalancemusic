@@ -722,3 +722,26 @@ fn main() {
         }
     });
 }
+
+/// Triggers a browser download for url instead of opening a new tab.
+#[cfg(target_arch = "wasm32")]
+pub fn download_url(url: &str, filename: &str) {
+    use wasm_bindgen::JsCast;
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let Ok(el) = doc.create_element("a") else { return };
+    let Ok(anchor) = el.dyn_into::<web_sys::HtmlAnchorElement>() else {
+        return;
+    };
+    anchor.set_href(url);
+    anchor.set_download(filename);
+    if let Some(body) = doc.body() {
+        let _ = body.append_child(anchor.as_ref());
+        anchor.click();
+        let _ = body.remove_child(anchor.as_ref());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn download_url(_url: &str, _filename: &str) {}

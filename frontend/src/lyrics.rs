@@ -55,6 +55,7 @@ pub struct LyricsDraft {
     pub instrumental: bool,
     pub raw_mode: bool,
     pub raw: String,
+    pub confirm_clear: bool,
 }
 
 impl LyricsDraft {
@@ -257,9 +258,18 @@ pub fn show(ui: &mut Ui, draft: &mut LyricsDraft) -> bool {
                 changed = true;
             }
         }
-        if ui.button("Clear").clicked() {
-            draft.sections.clear();
-            changed = true;
+        if draft.confirm_clear {
+            ui.label(RichText::new("Delete all lyrics?").small().color(THEME.status_warn));
+            if ui.button("Yes, clear").clicked() {
+                draft.sections.clear();
+                draft.confirm_clear = false;
+                changed = true;
+            }
+            if ui.button("Keep").clicked() {
+                draft.confirm_clear = false;
+            }
+        } else if ui.button("Clear").clicked() {
+            draft.confirm_clear = true;
         }
     });
     let preview = draft.to_prompt();

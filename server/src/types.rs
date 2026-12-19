@@ -171,6 +171,7 @@ pub struct Job {
     pub has_tokens: bool,
     pub has_plan: bool,
     pub model_path: String,
+    pub load_seconds: f64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

@@ -32,24 +32,44 @@ pub fn fmt_bytes(n: i64) -> String {
     }
 }
 
-pub fn stepper(ui: &mut Ui, stage_index: i32, running: bool) {
-    let steps = ["Load", "Tokens", "Audio", "Done"];
+pub fn stepper(ui: &mut Ui, job: &crate::api::Job) {
+    let running = job.state == "running";
+    let elapsed = job.elapsed_seconds;
+    let completed = job.load_seconds + job.lm_seconds + job.dit_seconds;
+    let active_live = (elapsed - completed).max(0.0);
+    let items: [(&str, f64); 4] = [
+        ("Load", job.load_seconds),
+        ("Tokens", job.lm_seconds),
+        ("Audio", job.dit_seconds),
+        ("Done", if job.total_seconds > 0.0 { job.total_seconds } else { elapsed }),
+    ];
     ui.horizontal_wrapped(|ui| {
-        for (i, name) in steps.iter().enumerate() {
+        for (i, (name, secs)) in items.iter().enumerate() {
             let idx = i as i32 + 1;
-            let text = if idx <= stage_index {
-                RichText::new(format!("● {name}")).small().color(COL_ACCENT)
-            } else if idx == stage_index + 1 && running {
-                RichText::new(format!("◐ {name}")).small().color(COL_GREEN)
+            let is_active = running && job.stage_index == idx;
+            let value = if is_active { secs + active_live } else { *secs };
+            let shown = if value > 0.0 {
+                format!("{name} {}", fmt_secs(value))
+            } else if is_active || (running && idx <= job.stage_index) {
+                format!("{name} …")
             } else {
-                RichText::new(format!("○ {name}")).small().color(COL_MUTED)
+                format!("{name} -")
             };
-            ui.label(text);
-            if i + 1 < steps.len() {
+            let color = if idx <= job.stage_index { COL_ACCENT } else { COL_MUTED };
+            ui.label(RichText::new(shown).small().color(color));
+            if i < items.len() - 1 {
                 ui.label(RichText::new("→").small().color(COL_MUTED));
             }
         }
     });
+}
+
+fn fmt_secs(v: f64) -> String {
+    if v >= 60.0 {
+        fmt_clock(v)
+    } else {
+        format!("{v:.0}s")
+    }
 }
 
 fn log_line_color(line: &str) -> Color32 {
