@@ -11,13 +11,6 @@ WebAssembly and the server is Rust.
   [longyu1315](https://huggingface.co/longyu1315) on Hugging Face:
   [king-balance-preview](https://huggingface.co/longyu1315/king-balance-preview) ·
   [king-diverse-preview](https://huggingface.co/longyu1315/king-diverse-preview)
-- **Runtime & base model** — both checkpoints are built on
-  [ACE-Music-V1-Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash)
-  ([Hugging Face](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash)); inference runs through
-  that project's `acemusic` package.
-- **License** — model weights are released under the ACE Music v1 Flash Community License
-  Agreement; see each model's model card and its `LICENSE*` files. This studio's own code is MIT
-  (see [LICENSE](LICENSE)).
 
 ## Requirements
 
