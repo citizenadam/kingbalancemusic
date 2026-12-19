@@ -437,6 +437,9 @@ impl GenerateView {
 
         if let Some(s) = status {
             if s.models.len() > 1 {
+                ui.label(THEME.muted(
+                    "Switching model reloads the LM, DiT and decoder: 1-2m load.",
+                ));
                 ui.horizontal(|ui| {
                     ui.label(THEME.muted("Model"));
                     egui::ComboBox::from_id_salt("model_select")
@@ -457,9 +460,6 @@ impl GenerateView {
                             }
                         });
                 });
-                ui.label(THEME.muted(
-                    "Switching model reloads the LM, DiT and decoder: 1-2m load.",
-                ));
             }
             let selected = s
                 .models
