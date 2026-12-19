@@ -34,14 +34,10 @@ WebAssembly and the server is Rust.
 ./run.sh              # builds the WASM UI when stale, then starts the studio
 ```
 
-Open the printed address (default http://127.0.0.1:8434; if the port is taken the next open
-one is used).
-
 ### Models
 
 The weights are not stored in this repository. Download them either from the studio
-(select the model in the Generate rail and press **Download now**; it warns before the ~15 GB
-transfer, checks free disk space and can be cancelled) or with the HF CLI:
+(select the model in the Generate rail and press **Download now*
 
 ```bash
 hf download longyu1315/king-balance-preview --local-dir ./models/king-balance-preview
