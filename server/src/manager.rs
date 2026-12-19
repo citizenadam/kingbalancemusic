@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use regex::Regex;
@@ -884,6 +883,14 @@ impl Manager {
             unsafe {
                 libc::kill(-pid, libc::SIGTERM);
             }
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .spawn();
+            }
+            #[cfg(not(any(unix, windows)))]
+            let _ = pid;
         }
         Ok(())
     }
@@ -1403,16 +1410,25 @@ impl Manager {
         }
         if let Some(pid) = kill_pid {
             #[cfg(unix)]
-            unsafe {
-                libc::kill(-pid, libc::SIGTERM);
-            }
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(4)).await;
-                #[cfg(unix)]
+            {
                 unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
+                    libc::kill(-pid, libc::SIGTERM);
                 }
-            });
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                });
+            }
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .spawn();
+            }
+            #[cfg(not(any(unix, windows)))]
+            let _ = pid;
         }
         Ok(())
     }
