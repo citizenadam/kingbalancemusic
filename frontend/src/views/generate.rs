@@ -131,7 +131,7 @@ impl GenerateView {
             kernel_flags: String::new(),
             offload_mode: String::new(),
             streaming: true,
-            checkpoint_interval: 30.0,
+            checkpoint_interval: 5.0,
             score: String::new(),
             score_semitones: 0,
             score_octaves: 0,
@@ -600,8 +600,8 @@ impl GenerateView {
             ui.label(THEME.muted("cap; the plan decides the song length"));
         });
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.streaming, "Streaming")
-                .on_hover_text("Publish audio as windows commit (default). Uncheck to render the whole song at once.");
+            ui.checkbox(&mut self.streaming, "Live Preview")
+                .on_hover_text("Stream audio while it renders (default on). Uncheck to render the whole song at once.");
             ui.label(THEME.muted("checkpoint every"));
             ui.add(
                 egui::DragValue::new(&mut self.checkpoint_interval)
@@ -851,10 +851,10 @@ impl GenerateView {
             ui.end_row();
             ui.label(THEME.muted("checkpoint cadence"));
             ui.horizontal(|ui| {
-                if ui.small_button("5 s").clicked() {
+                if ui.small_button("5 s (default)").clicked() {
                     self.checkpoint_interval = 5.0;
                 }
-                if ui.small_button("30 s (default)").clicked() {
+                if ui.small_button("30 s").clicked() {
                     self.checkpoint_interval = 30.0;
                 }
                 ui.add(

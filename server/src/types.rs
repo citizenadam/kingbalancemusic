@@ -352,10 +352,21 @@ camel_struct!(DiskModel {
 
 camel_struct!(DiskJob {
     id: String,
+    caption: String,
     bytes: i64,
     checkpoint_bytes: i64,
     state: String,
     has_audio: bool,
+});
+
+camel_struct!(CancelRequest {
+    mode: String,
+    save_at_samples: Option<i64>,
+});
+
+camel_struct!(SavePointResponse {
+    samples: i64,
+    committed_seconds: f64,
 });
 
 camel_struct!(DiskUsage {

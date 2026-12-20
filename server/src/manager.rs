@@ -75,6 +75,8 @@ pub struct ActiveRun {
     pub job_id: String,
     pub pid: Option<i32>,
     pub cancel_requested: bool,
+    pub cancel_discard: bool,
+    pub cancel_save_at: Option<u64>,
     pub last_lines: Vec<String>,
 }
 
@@ -253,7 +255,7 @@ fn validate_sampling(s: &Option<SamplingRequest>) -> Result<(), String> {
 }
 
 pub fn validate_checkpoint_interval(raw: Option<f64>) -> Result<f64, String> {
-    let v = raw.unwrap_or(30.0);
+    let v = raw.unwrap_or(5.0);
     if !v.is_finite() || v <= 0.0 || v > 3600.0 {
         return Err("checkpointIntervalSeconds must be a positive number up to 3600".into());
     }
@@ -675,7 +677,7 @@ impl Manager {
                 || job.checkpoint_interval_seconds <= 0.0
                 || job.checkpoint_interval_seconds > 3600.0
             {
-                job.checkpoint_interval_seconds = 30.0;
+                job.checkpoint_interval_seconds = 5.0;
             }
             self.refresh_artifacts(&mut job);
             st.jobs.insert(job.id.clone(), job);
@@ -1247,7 +1249,7 @@ impl Manager {
             model_path: model_path.to_string_lossy().into_owned(),
             created_at: now_rfc3339(),
             plan_only: true,
-            checkpoint_interval_seconds: 30.0,
+            checkpoint_interval_seconds: 5.0,
             ..Default::default()
         };
         if let Some(seed) = req.seed {
@@ -1343,7 +1345,7 @@ impl Manager {
             use_abc: !score_text.is_empty(),
             model_path: model_path.to_string_lossy().into_owned(),
             created_at: now_rfc3339(),
-            checkpoint_interval_seconds: 30.0,
+            checkpoint_interval_seconds: 5.0,
             streaming: req.streaming.unwrap_or(true),
             score: score_text.clone(),
             score_semitones,
@@ -1810,15 +1812,26 @@ impl Manager {
                     let bytes = dir_size(&path);
                     let cp = path.join("checkpoint.npz");
                     let checkpoint_bytes = fs::metadata(&cp).map(|m| m.len() as i64).unwrap_or(0);
-                    let (state, has_audio) = {
+                    let (state, has_audio, caption) = {
                         let st = self.state.lock().unwrap();
                         st.jobs
                             .get(&id)
-                            .map(|j| (j.state.clone(), j.has_audio))
-                            .unwrap_or_else(|| ("unknown".into(), false))
+                            .map(|j| {
+                                (
+                                    j.state.clone(),
+                                    j.has_audio,
+                                    if j.title.trim().is_empty() {
+                                        j.caption.clone()
+                                    } else {
+                                        j.title.clone()
+                                    },
+                                )
+                            })
+                            .unwrap_or_else(|| ("unknown".into(), false, String::new()))
                     };
                     largest_jobs.push(DiskJob {
                         id,
+                        caption,
                         bytes,
                         checkpoint_bytes,
                         state,
@@ -1840,7 +1853,6 @@ impl Manager {
             }
         }
         largest_jobs.sort_by_key(|a| std::cmp::Reverse(a.bytes));
-        largest_jobs.truncate(10);
         let models = self
             .model_dirs
             .iter()
@@ -1963,7 +1975,56 @@ impl Manager {
         Ok((deleted, failed))
     }
 
+    pub fn save_point(&self, id: &str) -> Result<(u64, f64), String> {
+        let committed = {
+            let st = self.state.lock().unwrap();
+            let Some(job) = st.jobs.get(id) else {
+                return Err("job not found".into());
+            };
+            if job.state != STATE_RUNNING {
+                return Err("job is not running".into());
+            }
+            if !job.streaming {
+                return Err("job is not live streaming".into());
+            }
+            (job.committed_seconds.max(0.0) * 48_000.0).round() as u64
+        };
+        let available = fs::metadata(self.stream_path(id))
+            .map(|m| m.len() / 8)
+            .unwrap_or(0);
+        let samples = committed.min(available);
+        let frames = samples / 1920;
+        let even = frames - frames % 2;
+        let aligned = even * 1920;
+        if aligned == 0 {
+            return Err("no committed audio to save yet".into());
+        }
+        Ok((aligned, aligned as f64 / 48_000.0))
+    }
+
     pub fn cancel_job(&self, id: &str) -> Result<(), String> {
+        self.cancel_job_mode(id, "", None)
+    }
+
+    pub fn cancel_job_mode(
+        &self,
+        id: &str,
+        mode: &str,
+        save_at_samples: Option<i64>,
+    ) -> Result<(), String> {
+        let mode = mode.trim();
+        if !matches!(mode, "" | "discard" | "save") {
+            return Err("cancel mode must be discard or save".into());
+        }
+        let save_samples = if mode == "save" {
+            let s = save_at_samples.ok_or("saveAtSamples is required for save cancel")?;
+            if s <= 0 {
+                return Err("saveAtSamples must be positive".into());
+            }
+            Some(s as u64)
+        } else {
+            None
+        };
         let mut kill_pid: Option<i32> = None;
         {
             let mut st = self.state.lock().unwrap();
@@ -1988,6 +2049,11 @@ impl Manager {
                 if let Some(run) = st.active.as_mut() {
                     if run.job_id == id {
                         run.cancel_requested = true;
+                        if mode == "discard" {
+                            run.cancel_discard = true;
+                        } else if let Some(s) = save_samples {
+                            run.cancel_save_at = Some(s);
+                        }
                         kill_pid = run.pid;
                     }
                 }
@@ -1996,14 +2062,20 @@ impl Manager {
                 return Err("job is not queued or running".into());
             }
         }
+        if let Some(samples) = save_samples {
+            let path = self.output_dir(id).join("cancel_at.txt");
+            fs::write(&path, samples.to_string())
+                .map_err(|e| format!("cannot write save point: {e}"))?;
+        }
         if let Some(pid) = kill_pid {
             #[cfg(unix)]
             {
                 unsafe {
                     libc::kill(-pid, libc::SIGTERM);
                 }
+                let grace_secs = if save_samples.is_some() { 60 } else { 4 };
                 tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(grace_secs)).await;
                     unsafe {
                         libc::kill(-pid, libc::SIGKILL);
                     }
@@ -2431,17 +2503,21 @@ impl Manager {
         // Flush and close the log file.
         drop(sink);
 
-        let cancel_requested = {
+        let active_run = {
             let mut st = self.state.lock().unwrap();
-            let cancel = st
-                .active
-                .as_ref()
-                .map(|a| a.cancel_requested)
-                .unwrap_or(false);
-            st.active = None;
-            cancel
+            st.active.take()
         };
+        let cancel_requested = active_run
+            .as_ref()
+            .map(|a| a.cancel_requested)
+            .unwrap_or(false);
+        let cancel_discard = active_run
+            .as_ref()
+            .map(|a| a.cancel_discard)
+            .unwrap_or(false);
+        let cancel_save_at = active_run.as_ref().and_then(|a| a.cancel_save_at);
         if cancel_requested {
+            let _ = fs::remove_file(self.output_dir(&job.id).join("cancel_at.txt"));
             let snapshot = {
                 let st = self.state.lock().unwrap();
                 st.jobs.get(&job.id).cloned()
@@ -2450,10 +2526,67 @@ impl Manager {
                 snapshot.state = STATE_CANCELLED.into();
                 snapshot.stage = STAGE_DONE.into();
                 snapshot.stage_index = 4;
-                snapshot.stage_detail = "Cancelled".into();
                 snapshot.error = "cancelled by user".into();
                 snapshot.finished_at = now_rfc3339();
-                self.sync_partial_stream_stats(&mut snapshot);
+                if cancel_discard {
+                    let _ = fs::remove_dir_all(self.output_dir(&job.id));
+                    let _ = fs::remove_file(self.checkpoint_path(&job.id));
+                    snapshot.stage_detail = "Cancelled (discarded)".into();
+                    snapshot.committed_seconds = 0.0;
+                    snapshot.duration_seconds = 0.0;
+                    snapshot.stream_buffer_seconds = 0.0;
+                    snapshot.music_tokens = 0;
+                    snapshot.has_audio = false;
+                    snapshot.has_tokens = false;
+                    snapshot.has_checkpoint = false;
+                    snapshot.checkpoint_bytes = 0;
+                    self.refresh_artifacts(&mut snapshot);
+                    snapshot.dir_bytes = dir_size(&self.job_dir(&job.id));
+                } else if cancel_save_at.is_some() {
+                    let wav = self.output_dir(&job.id).join("001").join("song.wav");
+                    if file_exists(&wav) {
+                        if let Ok(info) = crate::media::read_wav_header(&wav) {
+                            let secs = info.frames as f64 / f64::from(info.sample_rate);
+                            if secs > 0.0 {
+                                snapshot.duration_seconds = secs;
+                                snapshot.committed_seconds = secs;
+                                snapshot.stream_buffer_seconds = secs;
+                            }
+                        }
+                        if let Ok(raw) = fs::read(
+                            self.output_dir(&job.id)
+                                .join("001")
+                                .join("stage1_tokens.json"),
+                        ) {
+                            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                                if let Some(arr) = v.get("music_tokens").and_then(|a| a.as_array())
+                                {
+                                    snapshot.music_tokens = arr.len() as i32;
+                                }
+                                snapshot.has_tokens = true;
+                            }
+                        }
+                        snapshot.stage_detail = if snapshot.duration_seconds > 0.0 {
+                            format!("Cancelled (saved {:.1}s)", snapshot.duration_seconds)
+                        } else {
+                            "Cancelled".into()
+                        };
+                        self.refresh_artifacts(&mut snapshot);
+                    } else {
+                        if let Some(boundary) = cancel_save_at {
+                            let stream = self.stream_path(&job.id);
+                            if let Ok(f) = fs::OpenOptions::new().write(true).open(&stream) {
+                                let len = fs::metadata(&stream).map(|m| m.len()).unwrap_or(0);
+                                let _ = f.set_len((boundary * 8).min(len));
+                            }
+                        }
+                        snapshot.stage_detail = "Cancelled".into();
+                        self.sync_partial_stream_stats(&mut snapshot);
+                    }
+                } else {
+                    snapshot.stage_detail = "Cancelled".into();
+                    self.sync_partial_stream_stats(&mut snapshot);
+                }
                 {
                     let mut st = self.state.lock().unwrap();
                     if let Some(cur) = st.jobs.get_mut(&job.id) {
@@ -2946,7 +3079,7 @@ la la"
             max_abc_tokens: 8192,
             use_plan: true,
             use_abc: false,
-            checkpoint_interval_seconds: 30.0,
+            checkpoint_interval_seconds: 5.0,
             duration_seconds: 10.0,
             committed_seconds: 10.0,
             streaming: true,
@@ -3019,8 +3152,8 @@ la la"
     }
 
     #[test]
-    fn checkpoint_interval_defaults_to_30s_and_accepts_subsecond() {
-        assert_eq!(validate_checkpoint_interval(None), Ok(30.0));
+    fn checkpoint_interval_defaults_to_5s_and_accepts_subsecond() {
+        assert_eq!(validate_checkpoint_interval(None), Ok(5.0));
         assert_eq!(validate_checkpoint_interval(Some(5.0)), Ok(5.0));
         assert_eq!(validate_checkpoint_interval(Some(0.25)), Ok(0.25));
         assert!(validate_checkpoint_interval(Some(0.0)).is_err());
@@ -3106,7 +3239,7 @@ la la"
         assert!((child.cut_seconds - 0.96).abs() < 1e-9);
         assert!(child.streaming);
         assert_eq!(child.seed, 77);
-        assert_eq!(child.checkpoint_interval_seconds, 30.0);
+        assert_eq!(child.checkpoint_interval_seconds, 5.0);
         assert!(mgr.job_dir("parent-1").join("checkpoint.npz").is_file());
         let score_err = mgr
             .retake_job(
@@ -3176,6 +3309,62 @@ la la"
         assert_eq!(child.retake_kind, "score");
         assert!(child.experimental);
         assert!(mgr.job_dir(&child.id).join("abc_prefix.txt").is_file());
+        let _ = fs::remove_dir_all(&runs);
+    }
+
+    #[test]
+    fn save_point_snaps_to_even_stream_frames() {
+        let runs = temp_runs("savepoint");
+        let mgr = test_manager(&runs, false);
+        let mut job = done_job("job-live", &runs);
+        job.state = STATE_RUNNING.into();
+        job.streaming = true;
+        job.committed_seconds = 0.5;
+        let stream = mgr.stream_path("job-live");
+        fs::write(&stream, vec![0u8; 60_000 * 8]).unwrap();
+        {
+            let mut st = mgr.state.lock().unwrap();
+            st.jobs.insert("job-live".into(), job);
+        }
+        let (samples, seconds) = mgr.save_point("job-live").expect("save point");
+        assert_eq!(samples, 23_040);
+        assert!((seconds - 0.48).abs() < 1e-9);
+        assert!(mgr.cancel_job_mode("job-live", "bogus", None).is_err());
+        assert!(mgr.cancel_job_mode("job-live", "save", None).is_err());
+        assert!(mgr.cancel_job_mode("job-live", "save", Some(0)).is_err());
+        let _ = fs::remove_dir_all(&runs);
+    }
+
+    #[test]
+    fn disk_lists_all_jobs_with_titles() {
+        let runs = temp_runs("diskall");
+        let mgr = test_manager(&runs, false);
+        {
+            let mut st = mgr.state.lock().unwrap();
+            for i in 0..12 {
+                let id = format!("job-{i:02}");
+                let mut job = done_job(&id, &runs);
+                job.caption = format!("caption {i}");
+                if i % 2 == 0 {
+                    job.title = format!("Title {i}");
+                }
+                st.jobs.insert(id, job);
+            }
+        }
+        let usage = mgr.disk_usage();
+        assert_eq!(usage.largest_jobs.len(), 12);
+        let titled = usage
+            .largest_jobs
+            .iter()
+            .find(|j| j.id == "job-02")
+            .unwrap();
+        assert_eq!(titled.caption, "Title 2");
+        let untitled = usage
+            .largest_jobs
+            .iter()
+            .find(|j| j.id == "job-03")
+            .unwrap();
+        assert_eq!(untitled.caption, "caption 3");
         let _ = fs::remove_dir_all(&runs);
     }
 

@@ -20,16 +20,38 @@ pub fn state_label(state: &str) -> &'static str {
     THEME.state_label(state)
 }
 
-/// Human-readable byte count for download sizes (binary units).
+/// Human-readable approximate byte count: whole units, binary prefixes.
 pub fn fmt_bytes(n: i64) -> String {
-    let n = n.max(0) as f64;
-    const GB: f64 = 1073741824.0;
-    const MB: f64 = 1048576.0;
-    if n >= GB {
-        format!("{:.1} GB", n / GB)
+    let n = n.max(0);
+    const KB: i64 = 1024;
+    const MB: i64 = KB * 1024;
+    const GB: i64 = MB * 1024;
+    const TB: i64 = GB * 1024;
+    if n >= TB {
+        format!("{} TB", n / TB)
+    } else if n >= GB {
+        format!("{} GB", n / GB)
+    } else if n >= MB {
+        format!("{} MB", n / MB)
+    } else if n >= KB {
+        format!("{} KB", n / KB)
     } else {
-        format!("{:.0} MB", n / MB)
+        format!("{n} B")
     }
+}
+
+/// Exact byte count with thousands separators for confirmations.
+pub fn fmt_bytes_exact(n: i64) -> String {
+    let n = n.max(0);
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    format!("{out} bytes")
 }
 
 pub fn stepper(ui: &mut Ui, job: &crate::api::Job) {
@@ -53,14 +75,26 @@ pub fn stepper(ui: &mut Ui, job: &crate::api::Job) {
             } else {
                 format!("{name} -")
             };
-            let color = if idx <= job.stage_index { COL_ACCENT } else { COL_MUTED };
+            let color = if idx <= job.stage_index {
+                COL_ACCENT
+            } else {
+                COL_MUTED
+            };
             ui.label(RichText::new(shown).small().color(color));
             ui.label(RichText::new("→").small().color(COL_MUTED));
         }
         // Live clock: ticks while the job runs, settles on the final total.
-        let clock = if job.total_seconds > 0.0 { job.total_seconds } else { elapsed };
+        let clock = if job.total_seconds > 0.0 {
+            job.total_seconds
+        } else {
+            elapsed
+        };
         let color = if finished { COL_GREEN } else { COL_ACCENT };
-        ui.label(RichText::new(format!("⏱ {}", fmt_secs(clock))).small().color(color));
+        ui.label(
+            RichText::new(format!("⏱ {}", fmt_secs(clock)))
+                .small()
+                .color(color),
+        );
     });
 }
 
@@ -78,7 +112,10 @@ fn log_line_color(line: &str) -> Color32 {
         COL_RED
     } else if lower.contains("warn") {
         THEME.status_warn
-    } else if lower.contains("stage 1") || lower.contains("stage 2") || lower.contains("initialized") {
+    } else if lower.contains("stage 1")
+        || lower.contains("stage 2")
+        || lower.contains("initialized")
+    {
         COL_GREEN
     } else {
         THEME.text_primary
@@ -103,7 +140,10 @@ pub fn job_log(ui: &mut Ui, lines: &[String], max_height: f32) {
                     for line in lines {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(line).monospace().size(10.5).color(log_line_color(line)),
+                                RichText::new(line)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(log_line_color(line)),
                             )
                             .wrap(),
                         );

@@ -378,13 +378,38 @@ async fn handle_disk(State(state): State<Arc<AppState>>) -> Response {
 async fn handle_cancel(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
+    body: Bytes,
 ) -> Response {
-    if let Err(err) = state.mgr.cancel_job(&id) {
+    let req: CancelRequest = if body.is_empty() {
+        CancelRequest::default()
+    } else {
+        match decode_body(&body) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        }
+    };
+    if let Err(err) = state
+        .mgr
+        .cancel_job_mode(&id, &req.mode, req.save_at_samples)
+    {
         return json_err(StatusCode::BAD_REQUEST, &err);
     }
     match state.mgr.get_job(&id) {
         Some(detail) => json_ok(detail),
         None => json_ok(json!({"ok": true})),
+    }
+}
+
+async fn handle_save_point(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.mgr.save_point(&id) {
+        Ok((samples, committed_seconds)) => json_ok(SavePointResponse {
+            samples: samples as i64,
+            committed_seconds,
+        }),
+        Err(err) => json_err(StatusCode::BAD_REQUEST, &err),
     }
 }
 
@@ -790,6 +815,7 @@ async fn main() {
         .route("/api/jobs", get(handle_jobs_list).post(handle_jobs_create))
         .route("/api/jobs/{id}", get(handle_job).delete(handle_delete_job))
         .route("/api/jobs/{id}/cancel", post(handle_cancel))
+        .route("/api/jobs/{id}/save-point", post(handle_save_point))
         .route("/api/jobs/{id}/rerender", post(handle_rerender))
         .route("/api/jobs/{id}/retake", post(handle_retake))
         .route("/api/jobs/{id}/checkpoint", delete(handle_clean_checkpoint))

@@ -404,10 +404,18 @@ pub struct DiskModel {
 #[serde(default, rename_all = "camelCase")]
 pub struct DiskJob {
     pub id: String,
+    pub caption: String,
     pub bytes: i64,
     pub checkpoint_bytes: i64,
     pub state: String,
     pub has_audio: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SavePointResponse {
+    pub samples: i64,
+    pub committed_seconds: f64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -547,6 +555,7 @@ pub enum ApiEvent {
     Rerendered(Result<Job, String>),
     Retaken(Result<Job, String>),
     Cancelled(Result<(), String>),
+    SavePoint(String, Result<SavePointResponse, String>),
     Deleted(Result<(String, i64), String>),
     CheckpointCleaned(Result<(String, i64), String>),
     CheckpointsCleaned(Result<BulkCleanResponse, String>),
@@ -590,9 +599,9 @@ where
 {
     ehttp::fetch(req, move |res| {
         let parsed: Result<T, String> = match res {
-            Ok(resp) if (200..300).contains(&resp.status) => resp
-                .json::<T>()
-                .map_err(|e| format!("decode error: {e}")),
+            Ok(resp) if (200..300).contains(&resp.status) => {
+                resp.json::<T>().map_err(|e| format!("decode error: {e}"))
+            }
             Ok(resp) => {
                 let msg = resp
                     .json::<ErrorResponse>()
@@ -609,7 +618,11 @@ where
 
 impl Api {
     pub fn new(tx: Sender<ApiEvent>, ctx: Context) -> Self {
-        Self { base: detect_base(), tx, ctx }
+        Self {
+            base: detect_base(),
+            tx,
+            ctx,
+        }
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -621,7 +634,12 @@ impl Api {
         T: serde::de::DeserializeOwned + Send + 'static,
         F: FnOnce(Result<T, String>) -> ApiEvent + Send + 'static,
     {
-        fetch_json(ehttp::Request::get(self.url(path)), self.tx.clone(), self.ctx.clone(), map);
+        fetch_json(
+            ehttp::Request::get(self.url(path)),
+            self.tx.clone(),
+            self.ctx.clone(),
+            map,
+        );
     }
 
     fn post<T, B, F>(&self, path: &str, body: &B, map: F)
@@ -644,27 +662,33 @@ impl Api {
     }
 
     pub fn jobs(&self) {
-        self.get("/api/jobs", |res: Result<JobsResponse, String>| ApiEvent::Jobs(res.map(|r| r.jobs)));
+        self.get("/api/jobs", |res: Result<JobsResponse, String>| {
+            ApiEvent::Jobs(res.map(|r| r.jobs))
+        });
     }
 
     pub fn detail(&self, id: &str) {
         let id = id.to_string();
         let ev = id.clone();
-        self.get(&format!("/api/jobs/{id}"), move |res| ApiEvent::Detail(ev, res));
+        self.get(&format!("/api/jobs/{id}"), move |res| {
+            ApiEvent::Detail(ev, res)
+        });
     }
 
     pub fn waveform(&self, id: &str) {
         let ev = id.to_string();
-        self.get(&format!("/api/jobs/{id}/waveform?buckets=700"), move |res: Result<Waveform, String>| {
-            ApiEvent::Waveform(ev, res)
-        });
+        self.get(
+            &format!("/api/jobs/{id}/waveform?buckets=700"),
+            move |res: Result<Waveform, String>| ApiEvent::Waveform(ev, res),
+        );
     }
 
     pub fn markers(&self, id: &str) {
         let ev = id.to_string();
-        self.get(&format!("/api/jobs/{id}/markers"), move |res: Result<ClipMarkers, String>| {
-            ApiEvent::Markers(ev, res)
-        });
+        self.get(
+            &format!("/api/jobs/{id}/markers"),
+            move |res: Result<ClipMarkers, String>| ApiEvent::Markers(ev, res),
+        );
     }
 
     pub fn queue(&self) {
@@ -676,7 +700,9 @@ impl Api {
     }
 
     pub fn presets(&self) {
-        self.get("/api/presets", |res: Result<PresetsResponse, String>| ApiEvent::Presets(res.map(|r| r.presets)));
+        self.get("/api/presets", |res: Result<PresetsResponse, String>| {
+            ApiEvent::Presets(res.map(|r| r.presets))
+        });
     }
 
     pub fn create(&self, req: &GenerateRequest) {
@@ -684,7 +710,11 @@ impl Api {
     }
 
     pub fn rerender(&self, id: &str, req: &RerenderRequest) {
-        self.post(&format!("/api/jobs/{id}/rerender"), req, ApiEvent::Rerendered);
+        self.post(
+            &format!("/api/jobs/{id}/rerender"),
+            req,
+            ApiEvent::Rerendered,
+        );
     }
 
     pub fn plan(&self, req: &PlanRequest) {
@@ -693,7 +723,9 @@ impl Api {
 
     pub fn plan_result(&self, id: &str) {
         let ev = id.to_string();
-        self.get(&format!("/api/jobs/{id}/plan"), move |res| ApiEvent::PlanLoaded(ev, res));
+        self.get(&format!("/api/jobs/{id}/plan"), move |res| {
+            ApiEvent::PlanLoaded(ev, res)
+        });
     }
 
     pub fn render_plan(&self, req: &RenderPlanRequest) {
@@ -701,9 +733,11 @@ impl Api {
     }
 
     pub fn save_preset(&self, req: &PresetRequest) {
-        self.post("/api/presets", req, |res: Result<PresetsResponse, String>| {
-            ApiEvent::Presets(res.map(|r| r.presets))
-        });
+        self.post(
+            "/api/presets",
+            req,
+            |res: Result<PresetsResponse, String>| ApiEvent::Presets(res.map(|r| r.presets)),
+        );
     }
 
     /// POST /api/models/:id/download: fetch the model weights (~15 GB).
@@ -713,9 +747,11 @@ impl Api {
             #[serde(default)]
             model: String,
         }
-        self.post(&format!("/api/models/{id}/download"), &(), |res: Result<DownloadResponse, String>| {
-            ApiEvent::DownloadAction(res.map(|r| r.model))
-        });
+        self.post(
+            &format!("/api/models/{id}/download"),
+            &(),
+            |res: Result<DownloadResponse, String>| ApiEvent::DownloadAction(res.map(|r| r.model)),
+        );
     }
 
     /// POST /api/models/:id/download/cancel: stop a running download.
@@ -763,27 +799,44 @@ impl Api {
             #[serde(default)]
             failed: i64,
         }
-        self.post("/api/bulk-delete", &BulkRequest { states }, |res: Result<BulkResponse, String>| {
-            ApiEvent::BulkDeleted(res.map(|r| (r.deleted, r.failed)))
-        });
+        self.post(
+            "/api/bulk-delete",
+            &BulkRequest { states },
+            |res: Result<BulkResponse, String>| {
+                ApiEvent::BulkDeleted(res.map(|r| (r.deleted, r.failed)))
+            },
+        );
     }
 
     pub fn cancel(&self, id: &str) {
-        let request = ehttp::Request::post(self.url(&format!("/api/jobs/{id}/cancel")), Vec::new());
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
-        ehttp::fetch(request, move |res| {
-            let out = match res {
-                Ok(resp) if (200..300).contains(&resp.status) => Ok(()),
-                Ok(resp) => Err(resp
-                    .json::<ErrorResponse>()
-                    .map(|e| e.error)
-                    .unwrap_or_else(|_| format!("HTTP {}", resp.status))),
-                Err(err) => Err(err.to_string()),
-            };
-            let _ = tx.send(ApiEvent::Cancelled(out));
-            ctx.request_repaint();
-        });
+        self.cancel_mode(id, "", None);
+    }
+
+    pub fn cancel_mode(&self, id: &str, mode: &str, save_at_samples: Option<i64>) {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CancelRequest<'a> {
+            mode: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            save_at_samples: Option<i64>,
+        }
+        self.post(
+            &format!("/api/jobs/{id}/cancel"),
+            &CancelRequest {
+                mode,
+                save_at_samples,
+            },
+            |res: Result<JobDetail, String>| ApiEvent::Cancelled(res.map(|_| ())),
+        );
+    }
+
+    pub fn save_point(&self, id: &str) {
+        let id = id.to_string();
+        self.post(
+            &format!("/api/jobs/{id}/save-point"),
+            &(),
+            move |res: Result<SavePointResponse, String>| ApiEvent::SavePoint(id.clone(), res),
+        );
     }
 
     /// POST /api/gpu: pause or resume GPU work; pausing can stop the active job.
@@ -801,7 +854,10 @@ impl Api {
         }
         self.post(
             "/api/gpu",
-            &GpuRequest { paused, cancel_active },
+            &GpuRequest {
+                paused,
+                cancel_active,
+            },
             |res: Result<GpuResponse, String>| ApiEvent::GpuState(res.map(|r| r.paused)),
         );
     }
@@ -820,7 +876,10 @@ impl Api {
             }
             let out = match res {
                 Ok(resp) if (200..300).contains(&resp.status) => {
-                    let freed = resp.json::<FreedResponse>().map(|r| r.freed_bytes).unwrap_or(0);
+                    let freed = resp
+                        .json::<FreedResponse>()
+                        .map(|r| r.freed_bytes)
+                        .unwrap_or(0);
                     Ok((id.clone(), freed))
                 }
                 Ok(resp) => Err(resp
@@ -851,7 +910,10 @@ impl Api {
             }
             let out = match res {
                 Ok(resp) if (200..300).contains(&resp.status) => {
-                    let freed = resp.json::<FreedResponse>().map(|r| r.freed_bytes).unwrap_or(0);
+                    let freed = resp
+                        .json::<FreedResponse>()
+                        .map(|r| r.freed_bytes)
+                        .unwrap_or(0);
                     Ok((id.clone(), freed))
                 }
                 Ok(resp) => Err(resp

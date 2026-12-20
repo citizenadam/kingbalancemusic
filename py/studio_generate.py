@@ -29,7 +29,7 @@ FRAME_RATE = 25
 SAMPLES_PER_FRAME = SAMPLE_RATE // FRAME_RATE
 STREAM_GAIN = 0.45
 CHECKPOINT_SCHEMA = 1
-DEFAULT_CHECKPOINT_INTERVAL = 30.0
+DEFAULT_CHECKPOINT_INTERVAL = 5.0
 _CANCELLED = threading.Event()
 
 
@@ -1000,6 +1000,100 @@ class StreamSession:
         if len(pending):
             self._write_raw(np.clip(pending.astype(np.float32), -1.0, 1.0))
 
+    def finalize_partial(self, boundary_samples: int) -> dict:
+        """Finalize committed audio up to the confirmed save point; discard later PCM."""
+        import numpy as np
+
+        if self.stream_file is not None:
+            self.stream_file.flush()
+        max_frames = int(self.written_samples // SAMPLES_PER_FRAME)
+        frames = max(0, min(int(boundary_samples) // SAMPLES_PER_FRAME, max_frames))
+        if frames <= 0:
+            return {"frames": 0}
+        boundary = frames * SAMPLES_PER_FRAME
+        raw = np.fromfile(self.stream_path, dtype="<f4")
+        if raw.size < boundary * 2:
+            raise ValueError("save point exceeds committed stream")
+        pcm = raw[: boundary * 2].reshape(-1, 2).astype(np.float32, copy=False)
+        if not np.isfinite(pcm).all():
+            raise ValueError("non-finite PCM in save point")
+        if self.prefix_preserved:
+            gain = write_wav_exact(pcm, self.wav_path)
+            lufs_pre = None
+        else:
+            from acemusic import audio_output
+
+            target = float(self.args.loudness_target)
+            if not -40.0 <= target <= -5.0:
+                raise ValueError("loudness target must be between -40 and -5 LUFS")
+            audio_output.TARGET_LUFS = target
+            unscaled = pcm / np.float32(max(self.pcm_scale, 1e-6))
+            gain = float(audio_output.write_wav(unscaled, self.wav_path))
+            lufs_pre = round(target - 20.0 * math.log10(gain), 3) if gain > 0 else None
+        if not valid_wav(self.wav_path):
+            raise RuntimeError(f"partial WAV failed validation: {self.wav_path}")
+        self.last_gain = float(gain)
+        self.saved_pcm_scale = self.pcm_scale if self.prefix_preserved else self.pcm_scale * float(gain)
+        latent = self.timeline.latent[:frames].astype(np.float32, copy=True)
+        tokens = list(self.tokens[:frames])
+        music_ids = self._truncate_ids(self.music_ids, frames)
+        self.tokens = tokens
+        self.music_ids = music_ids
+        self.timeline.latent = latent
+        self.timeline.committed = boundary
+        self.timeline.pending = np.empty((0, 2), np.float32)
+        self.written_samples = boundary
+        if self.stream_file is not None:
+            self.stream_file.close()
+            self.stream_file = None
+        self.stream_path.unlink(missing_ok=True)
+        meta = self.checkpoint_metadata()
+        meta["committed_samples"] = boundary
+        meta["latent_frames"] = frames
+        meta["cancelled_save"] = True
+        save_checkpoint(
+            self.checkpoint_path,
+            meta,
+            latent,
+            np.empty((0, 2), np.float32),
+            music_ids,
+            tokens,
+        )
+        rec = {
+            "prompt_id": "001",
+            "seed": int(self.args.lm_seed),
+            "condition": self.condition,
+            "music_tokens": tokens,
+            "music_ids": music_ids,
+            "abc": self.abc_score,
+            "music_id_offset": self.music_id_offset,
+            "music_id_max": self.music_id_max,
+            "plan_text": self.plan_text,
+            "plan_source": self.plan_source,
+            "sampling": self.sampling,
+            "cancelled_save": True,
+        }
+        cache_path = self.song_dir / "stage1_tokens.json"
+        tmp = cache_path.with_name(cache_path.name + f".tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, cache_path)
+        duration = float(boundary) / float(SAMPLE_RATE)
+        meta_out = {
+            "cancelled_save": True,
+            "duration_seconds": duration,
+            "wav_gain": round(float(gain), 6),
+            "lufs_pre_master": lufs_pre,
+            "music_tokens": len(tokens),
+            "condition": self.condition,
+        }
+        meta_path = self.song_dir / "meta.json"
+        meta_path.write_text(json.dumps(meta_out, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(
+            f"[ACE-Stream] save-point finalized at {duration:.2f}s ({frames} frames); later audio discarded",
+            flush=True,
+        )
+        return {"frames": frames, "duration_seconds": duration, "wav_gain": gain}
+
     def finalize(self) -> dict:
         import numpy as np
 
@@ -1407,7 +1501,17 @@ def run_stream_mode(args, model_dir, output_dir, song_dir, sampling, caption, ly
         meta_path = song_dir / "meta.json"
         meta_path.write_text(json.dumps(rendered, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     except BaseException:
-        if session is not None:
+        partial_saved = False
+        if session is not None and _CANCELLED.is_set():
+            save_file = output_dir / "cancel_at.txt"
+            if save_file.is_file():
+                try:
+                    boundary = int(save_file.read_text(encoding="utf-8").strip())
+                    result = session.finalize_partial(boundary)
+                    partial_saved = result.get("frames", 0) > 0
+                except Exception as exc:
+                    print(f"[ACE-Error] save-point finalize failed: {exc}", file=sys.stderr, flush=True)
+        if session is not None and not partial_saved:
             try:
                 if session.stream_file is not None:
                     session.stream_file.flush()

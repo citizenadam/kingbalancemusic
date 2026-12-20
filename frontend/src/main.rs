@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use egui::RichText;
 
-use api::{Api, ApiEvent, BackendWarning, ClipMarkers, DiagnosticsResponse, DiskUsage, Job, JobDetail, Preset, QueueResponse, Status, Waveform};
+use api::{
+    Api, ApiEvent, BackendWarning, ClipMarkers, DiagnosticsResponse, DiskUsage, Job, JobDetail,
+    Preset, QueueResponse, Status, Waveform,
+};
 use audio::AudioPlayer;
 use theme::THEME;
 use views::detail::{DetailAction, DetailView};
@@ -66,6 +69,7 @@ pub struct App {
     disk_open: bool,
     disk_clean_confirm: bool,
     disk_confirm: Option<DiskAction>,
+    disk_filter: String,
     audio: AudioPlayer,
     inflight: Inflight,
     toast: Option<(bool, String)>,
@@ -110,6 +114,7 @@ impl App {
             disk_open: false,
             disk_clean_confirm: false,
             disk_confirm: None,
+            disk_filter: String::new(),
             audio: AudioPlayer::new(),
             inflight: Inflight {
                 status: true,
@@ -231,7 +236,8 @@ impl App {
                     self.inflight.markers = false;
                     match res {
                         Ok(m) => {
-                            if self.detail.as_ref().map(|d| d.job.id.as_str()) == Some(id.as_str()) {
+                            if self.detail.as_ref().map(|d| d.job.id.as_str()) == Some(id.as_str())
+                            {
                                 self.markers = Some(m);
                             }
                         }
@@ -255,11 +261,34 @@ impl App {
                     Err(err) => self.toast = Some((false, err)),
                 },
                 ApiEvent::Cancelled(res) => {
+                    self.detail_view.save_point_pending = false;
+                    self.detail_view.save_point_confirm = None;
+                    self.detail_view.discard_confirm = false;
                     self.toast = Some(match res {
                         Ok(()) => (true, "Cancellation requested".to_string()),
                         Err(err) => (false, err),
                     });
                     self.reset_poll();
+                }
+                ApiEvent::SavePoint(id, res) => {
+                    if self.selected.as_deref() == Some(id.as_str())
+                        && self
+                            .detail
+                            .as_ref()
+                            .map(|d| d.job.state == "running")
+                            .unwrap_or(false)
+                    {
+                        self.detail_view.save_point_pending = false;
+                        match res {
+                            Ok(p) => {
+                                self.detail_view.save_point_confirm =
+                                    Some((id, p.committed_seconds, p.samples as u64));
+                            }
+                            Err(err) => {
+                                self.toast = Some((false, format!("save point: {err}")));
+                            }
+                        }
+                    }
                 }
                 ApiEvent::Retaken(res) => match res {
                     Ok(job) => {
@@ -279,7 +308,10 @@ impl App {
                                 self.markers = None;
                                 self.waveform_for.clear();
                             }
-                            self.toast = Some((true, format!("Deleted {id} (freed {})", views::fmt_bytes(freed))));
+                            self.toast = Some((
+                                true,
+                                format!("Deleted {id} (freed {})", views::fmt_bytes(freed)),
+                            ));
                         }
                         Err(err) => self.toast = Some((false, err)),
                     }
@@ -288,7 +320,13 @@ impl App {
                 ApiEvent::CheckpointCleaned(res) => {
                     match res {
                         Ok((id, freed)) => {
-                            self.toast = Some((true, format!("Cleaned checkpoint for {id} (freed {})", views::fmt_bytes(freed))));
+                            self.toast = Some((
+                                true,
+                                format!(
+                                    "Cleaned checkpoint for {id} (freed {})",
+                                    views::fmt_bytes(freed)
+                                ),
+                            ));
                         }
                         Err(err) => self.toast = Some((false, err)),
                     }
@@ -299,7 +337,11 @@ impl App {
                         Ok(r) => {
                             self.toast = Some((
                                 true,
-                                format!("Cleaned {} checkpoints (freed {})", r.count, views::fmt_bytes(r.freed_bytes)),
+                                format!(
+                                    "Cleaned {} checkpoints (freed {})",
+                                    r.count,
+                                    views::fmt_bytes(r.freed_bytes)
+                                ),
                             ));
                         }
                         Err(err) => self.toast = Some((false, err)),
@@ -447,10 +489,14 @@ impl App {
             let running_stream = job_view
                 .map(|j| j.state == "running" && j.committed_seconds > 0.0)
                 .unwrap_or(false);
-            if complete && (self.waveform_for != id || self.waveform.is_none()) && !self.inflight.waveform {
+            if complete
+                && (self.waveform_for != id || self.waveform.is_none())
+                && !self.inflight.waveform
+            {
                 self.inflight.waveform = true;
                 self.api.waveform(&id);
-            } else if running_stream && !self.inflight.waveform && now - self.last_wave_poll >= 1.2 {
+            } else if running_stream && !self.inflight.waveform && now - self.last_wave_poll >= 1.2
+            {
                 self.inflight.waveform = true;
                 self.last_wave_poll = now;
                 self.api.waveform(&id);
@@ -463,14 +509,20 @@ impl App {
             if self.gen.plan_mode && self.gen.plan.is_none() && !self.inflight.plan {
                 if let Some(plan_id) = self.gen.plan_job.clone() {
                     let job = self.jobs.iter().find(|j| j.id == plan_id);
-                    let done = job.map(|j| j.state == "complete" && j.has_plan).unwrap_or(false);
+                    let done = job
+                        .map(|j| j.state == "complete" && j.has_plan)
+                        .unwrap_or(false);
                     if done {
                         self.inflight.plan = true;
                         self.api.plan_result(&plan_id);
-                    } else if job.map(|j| j.state == "error" || j.state == "cancelled").unwrap_or(false) {
+                    } else if job
+                        .map(|j| j.state == "error" || j.state == "cancelled")
+                        .unwrap_or(false)
+                    {
                         self.gen.submitting = false;
                         self.gen.plan_job = None;
-                        self.gen.message = Some((false, "Plan job failed; check the run log".to_string()));
+                        self.gen.message =
+                            Some((false, "Plan job failed; check the run log".to_string()));
                     }
                 }
             }
@@ -496,7 +548,13 @@ impl App {
                     .detail
                     .as_ref()
                     .filter(|d| d.job.id == id)
-                    .map(|d| (d.job.state.clone(), d.job.has_audio, d.job.committed_seconds))
+                    .map(|d| {
+                        (
+                            d.job.state.clone(),
+                            d.job.has_audio,
+                            d.job.committed_seconds,
+                        )
+                    })
                     .or_else(|| {
                         self.jobs
                             .iter()
@@ -508,17 +566,36 @@ impl App {
                     let ended = self.audio.is_ended(&id);
                     let pos = self.audio.position(&id);
                     if state == "complete" && has_audio && !self.audio.is_final(&id) {
-                        self.audio.switch_to_final(&id, &self.api.base, pos, playing || ended);
+                        self.audio
+                            .switch_to_final(&id, &self.api.base, pos, playing || ended);
                     } else if state == "running" && committed > 0.0 {
                         let snapshot = self.audio.snapshot_committed(&id);
                         let near_end = pos >= (snapshot - 0.25).max(0.0);
                         if committed > snapshot + 0.05 {
                             if near_end && (playing || ended) {
-                                self.audio.reload_live_at(&id, &self.api.base, pos.max(0.0), committed, true);
+                                self.audio.reload_live_at(
+                                    &id,
+                                    &self.api.base,
+                                    pos.max(0.0),
+                                    committed,
+                                    true,
+                                );
                             } else if near_end {
-                                self.audio.reload_live_at(&id, &self.api.base, pos.max(0.0), committed, false);
+                                self.audio.reload_live_at(
+                                    &id,
+                                    &self.api.base,
+                                    pos.max(0.0),
+                                    committed,
+                                    false,
+                                );
                             } else if snapshot == 0.0 && playing {
-                                self.audio.reload_live_at(&id, &self.api.base, pos.max(0.0), committed, true);
+                                self.audio.reload_live_at(
+                                    &id,
+                                    &self.api.base,
+                                    pos.max(0.0),
+                                    committed,
+                                    true,
+                                );
                             }
                         }
                     }
@@ -579,18 +656,18 @@ impl App {
                     THEME.pill(ui, "idle", THEME.status_idle);
                 }
                 if let Some(d) = &self.disk {
-                    let free_gb = d.free_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
-                    let used_gb = (d.total_bytes - d.free_bytes) as f32 / (1024.0 * 1024.0 * 1024.0);
-                    let total_gb = d.total_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
                     if ui
                         .add(egui::Button::new(
-                            RichText::new(format!("Disk {:.1} GB free", free_gb)).small().color(THEME.text_muted),
+                            RichText::new(format!("Disk {} free", views::fmt_bytes(d.free_bytes)))
+                                .small()
+                                .color(THEME.text_muted),
                         ))
                         .on_hover_text(format!(
-                            "{:.1}/{:.1} GB used · studio runs {:.1} GB · click for breakdown and cleanup",
-                            used_gb,
-                            total_gb,
-                            d.runs_bytes as f32 / (1024.0 * 1024.0 * 1024.0)
+                            "{} used of {} · songs use {} ({} free exact) · click for breakdown and cleanup",
+                            views::fmt_bytes(d.total_bytes - d.free_bytes),
+                            views::fmt_bytes(d.total_bytes),
+                            views::fmt_bytes(d.runs_bytes),
+                            views::fmt_bytes_exact(d.free_bytes)
                         ))
                         .clicked()
                     {
@@ -644,27 +721,25 @@ impl App {
         egui::Window::new("Diagnostics")
             .open(&mut open)
             .default_width(420.0)
-            .show(ctx, |ui| {
-                match &self.diag {
-                    Some(d) => {
-                        THEME.section_title(ui, "Runtime");
-                        ui.label(THEME.muted(format!(
-                            "causal_conv1d {} · flash_attn {} · triton {} · shift {:.2}",
-                            yn(d.runtime.causal_conv1d),
-                            yn(d.runtime.flash_attn),
-                            yn(d.runtime.triton),
-                            d.runtime.default_shift
-                        )));
-                        ui.separator();
-                        THEME.section_title(ui, "Warnings");
-                        warnings_list(ui, &d.warnings);
-                    }
-                    None => {
-                        ui.label(THEME.muted("Loading diagnostics…"));
-                        if !self.inflight.diagnostics {
-                            self.inflight.diagnostics = true;
-                            self.api.diagnostics();
-                        }
+            .show(ctx, |ui| match &self.diag {
+                Some(d) => {
+                    THEME.section_title(ui, "Runtime");
+                    ui.label(THEME.muted(format!(
+                        "causal_conv1d {} · flash_attn {} · triton {} · shift {:.2}",
+                        yn(d.runtime.causal_conv1d),
+                        yn(d.runtime.flash_attn),
+                        yn(d.runtime.triton),
+                        d.runtime.default_shift
+                    )));
+                    ui.separator();
+                    THEME.section_title(ui, "Warnings");
+                    warnings_list(ui, &d.warnings);
+                }
+                None => {
+                    ui.label(THEME.muted("Loading diagnostics…"));
+                    if !self.inflight.diagnostics {
+                        self.inflight.diagnostics = true;
+                        self.api.diagnostics();
                     }
                 }
             });
@@ -683,7 +758,7 @@ impl App {
         let mut delete_job: Option<String> = None;
         egui::Window::new("Disk usage")
             .open(&mut open)
-            .default_width(620.0)
+            .default_width(680.0)
             .show(ctx, |ui| {
                 let Some(d) = &usage else {
                     ui.label(THEME.muted("Loading disk usage…"));
@@ -692,44 +767,55 @@ impl App {
                     }
                     return;
                 };
-                let gib = |v: i64| v as f64 / (1024.0 * 1024.0 * 1024.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(THEME.mono(format!(
-                        "{}: {:.1} GB free of {:.1} GB · studio runs {:.1} GB",
+                        "{}: {} free of {} · songs use {}",
                         d.path,
-                        gib(d.free_bytes),
-                        gib(d.total_bytes),
-                        gib(d.runs_bytes)
-                    )));
+                        views::fmt_bytes(d.free_bytes),
+                        views::fmt_bytes(d.total_bytes),
+                        views::fmt_bytes(d.runs_bytes)
+                    )))
+                    .on_hover_text(format!(
+                        "free {} · total {} · songs {}",
+                        views::fmt_bytes_exact(d.free_bytes),
+                        views::fmt_bytes_exact(d.total_bytes),
+                        views::fmt_bytes_exact(d.runs_bytes)
+                    ));
                     if ui.small_button("Refresh").clicked() {
                         refresh = true;
                     }
                 });
                 ui.separator();
                 THEME.section_title(ui, "runs/ breakdown");
-                egui::Grid::new("disk_categories").num_columns(2).spacing([18.0, 2.0]).show(ui, |ui| {
-                    for (name, bytes) in [
-                        ("audio + exports", d.categories.audio),
-                        ("checkpoints", d.categories.checkpoints),
-                        ("tokens + manifests", d.categories.tokens_manifests),
-                        ("logs", d.categories.logs),
-                        ("presets + other", d.categories.presets_other),
-                    ] {
-                        ui.label(THEME.muted(name));
-                        ui.label(THEME.mono(views::fmt_bytes(bytes)));
-                        ui.end_row();
-                    }
-                });
+                egui::Grid::new("disk_categories")
+                    .num_columns(2)
+                    .spacing([18.0, 2.0])
+                    .show(ui, |ui| {
+                        for (name, bytes) in [
+                            ("audio + exports", d.categories.audio),
+                            ("checkpoints", d.categories.checkpoints),
+                            ("tokens + manifests", d.categories.tokens_manifests),
+                            ("logs", d.categories.logs),
+                            ("presets + other", d.categories.presets_other),
+                        ] {
+                            ui.label(THEME.muted(name));
+                            ui.label(THEME.mono(views::fmt_bytes(bytes)))
+                                .on_hover_text(views::fmt_bytes_exact(bytes));
+                            ui.end_row();
+                        }
+                    });
                 let cp_total = d.categories.checkpoints;
                 ui.horizontal_wrapped(|ui| {
                     if cp_total > 0 {
                         if self.disk_clean_confirm {
                             if ui
-                                .add(egui::Button::new(RichText::new(format!(
-                                    "Confirm clean all checkpoints (free {})",
-                                    views::fmt_bytes(cp_total)
+                                .add(egui::Button::new(
+                                    RichText::new(format!(
+                                        "Confirm clean all checkpoints (free {})",
+                                        views::fmt_bytes_exact(cp_total)
+                                    ))
+                                    .color(THEME.status_error),
                                 ))
-                                .color(THEME.status_error)))
                                 .clicked()
                             {
                                 clean_all = true;
@@ -739,7 +825,10 @@ impl App {
                                 self.disk_clean_confirm = false;
                             }
                         } else if ui
-                            .button(format!("Clean all checkpoints (free {})", views::fmt_bytes(cp_total)))
+                            .button(format!(
+                                "Clean all checkpoints (free {})",
+                                views::fmt_bytes(cp_total)
+                            ))
                             .clicked()
                         {
                             self.disk_clean_confirm = true;
@@ -753,55 +842,111 @@ impl App {
                 for m in &d.models {
                     ui.horizontal(|ui| {
                         ui.label(THEME.mono(m.id.clone()));
-                        ui.label(THEME.muted(views::fmt_bytes(m.bytes)));
+                        ui.label(THEME.muted(views::fmt_bytes(m.bytes)))
+                            .on_hover_text(views::fmt_bytes_exact(m.bytes));
                     });
                 }
                 ui.separator();
-                THEME.section_title(ui, "Largest songs");
-                egui::ScrollArea::vertical().max_height(230.0).show(ui, |ui| {
-                    for job in &d.largest_jobs {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(THEME.mono(job.id.clone()));
-                            ui.label(THEME.muted(format!("{} · {}", job.state, views::fmt_bytes(job.bytes))));
-                            if job.checkpoint_bytes > 0 {
-                                ui.label(THEME.muted(format!("checkpoint {}", views::fmt_bytes(job.checkpoint_bytes))));
-                            }
-                            let busy = job.state == "running" || job.state == "queued";
-                            if !busy {
-                                let clean_confirm = matches!(&self.disk_confirm, Some(DiskAction::CleanJob(id)) if id == &job.id);
-                                if clean_confirm {
-                                    if ui
-                                        .small_button(format!("Confirm clean (free {})", views::fmt_bytes(job.checkpoint_bytes)))
-                                        .clicked()
-                                    {
-                                        clean_job = Some(job.id.clone());
-                                        self.disk_confirm = None;
-                                    }
-                                    if ui.small_button("Cancel").clicked() {
-                                        self.disk_confirm = None;
-                                    }
-                                } else if job.checkpoint_bytes > 0 && ui.small_button("Clean checkpoint").clicked() {
-                                    self.disk_confirm = Some(DiskAction::CleanJob(job.id.clone()));
-                                }
-                                let delete_confirm = matches!(&self.disk_confirm, Some(DiskAction::DeleteJob(id)) if id == &job.id);
-                                if delete_confirm {
-                                    if ui
-                                        .small_button(format!("Confirm delete (free {})", views::fmt_bytes(job.bytes)))
-                                        .clicked()
-                                    {
-                                        delete_job = Some(job.id.clone());
-                                        self.disk_confirm = None;
-                                    }
-                                    if ui.small_button("Cancel").clicked() {
-                                        self.disk_confirm = None;
-                                    }
-                                } else if ui.small_button("Delete song").clicked() {
-                                    self.disk_confirm = Some(DiskAction::DeleteJob(job.id.clone()));
-                                }
-                            }
-                        });
-                    }
+                ui.horizontal(|ui| {
+                    THEME.section_title(
+                        ui,
+                        &format!("All songs (largest first) ({})", d.largest_jobs.len()),
+                    );
+                    ui.label(THEME.muted("search"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.disk_filter)
+                            .desired_width(180.0)
+                            .hint_text("song, id, state"),
+                    );
                 });
+                let needle = self.disk_filter.trim().to_ascii_lowercase();
+                let rows: Vec<&crate::api::DiskJob> = d
+                    .largest_jobs
+                    .iter()
+                    .filter(|job| {
+                        needle.is_empty()
+                            || job.caption.to_ascii_lowercase().contains(&needle)
+                            || job.id.to_ascii_lowercase().contains(&needle)
+                            || job.state.to_ascii_lowercase().contains(&needle)
+                    })
+                    .collect();
+                egui::ScrollArea::vertical()
+                    .max_height(280.0)
+                    .show(ui, |ui| {
+                        if rows.is_empty() {
+                            ui.label(THEME.muted("No matching songs."));
+                        }
+                        for job in rows {
+                            ui.horizontal_wrapped(|ui| {
+                                let name = if job.caption.trim().is_empty() {
+                                    job.id.clone()
+                                } else {
+                                    views::jobs::ellipsis(&job.caption, 46)
+                                };
+                                ui.label(RichText::new(name).strong());
+                                ui.label(THEME.muted(format!(
+                                    "{} · {} · {}",
+                                    job.state,
+                                    views::fmt_bytes(job.bytes),
+                                    job.id
+                                )))
+                                .on_hover_text(format!(
+                                    "folder {} · checkpoint {}",
+                                    views::fmt_bytes_exact(job.bytes),
+                                    views::fmt_bytes_exact(job.checkpoint_bytes)
+                                ));
+                                let busy = job.state == "running" || job.state == "queued";
+                                if !busy {
+                                    let clean_confirm = matches!(
+                                        &self.disk_confirm,
+                                        Some(DiskAction::CleanJob(id)) if id == &job.id
+                                    );
+                                    if clean_confirm {
+                                        if ui
+                                            .small_button(format!(
+                                                "Confirm clean (free {})",
+                                                views::fmt_bytes_exact(job.checkpoint_bytes)
+                                            ))
+                                            .clicked()
+                                        {
+                                            clean_job = Some(job.id.clone());
+                                            self.disk_confirm = None;
+                                        }
+                                        if ui.small_button("Cancel").clicked() {
+                                            self.disk_confirm = None;
+                                        }
+                                    } else if job.checkpoint_bytes > 0
+                                        && ui.small_button("Clean checkpoint").clicked()
+                                    {
+                                        self.disk_confirm =
+                                            Some(DiskAction::CleanJob(job.id.clone()));
+                                    }
+                                    let delete_confirm = matches!(
+                                        &self.disk_confirm,
+                                        Some(DiskAction::DeleteJob(id)) if id == &job.id
+                                    );
+                                    if delete_confirm {
+                                        if ui
+                                            .small_button(format!(
+                                                "Confirm delete (free {})",
+                                                views::fmt_bytes_exact(job.bytes)
+                                            ))
+                                            .clicked()
+                                        {
+                                            delete_job = Some(job.id.clone());
+                                            self.disk_confirm = None;
+                                        }
+                                        if ui.small_button("Cancel").clicked() {
+                                            self.disk_confirm = None;
+                                        }
+                                    } else if ui.small_button("Delete song").clicked() {
+                                        self.disk_confirm =
+                                            Some(DiskAction::DeleteJob(job.id.clone()));
+                                    }
+                                }
+                            });
+                        }
+                    });
             });
         self.disk_open = open;
         if refresh {
@@ -844,7 +989,10 @@ impl App {
             )
             .show(ui, |ui| {
                 let draft = self.gen.to_request();
-                if let Some(action) = self.queue_view.show(ui, self.queue.as_ref(), &self.presets, &draft) {
+                if let Some(action) =
+                    self.queue_view
+                        .show(ui, self.queue.as_ref(), &self.presets, &draft)
+                {
                     match action {
                         QueueAction::Cancel(id) => self.api.cancel(&id),
                         QueueAction::LoadPreset(req) => {
@@ -852,14 +1000,13 @@ impl App {
                             self.toast = Some((true, "Preset loaded into the form".to_string()));
                         }
                         QueueAction::SavePreset(name, req) => {
-                            self.api.save_preset(&api::PresetRequest { name, request: req });
+                            self.api
+                                .save_preset(&api::PresetRequest { name, request: req });
                         }
-                        QueueAction::CopyRequest(req) => {
-                            match serde_json::to_string_pretty(&req) {
-                                Ok(text) => ctx.copy_text(text),
-                                Err(err) => self.toast = Some((false, format!("encode: {err}"))),
-                            }
-                        }
+                        QueueAction::CopyRequest(req) => match serde_json::to_string_pretty(&req) {
+                            Ok(text) => ctx.copy_text(text),
+                            Err(err) => self.toast = Some((false, format!("encode: {err}"))),
+                        },
                     }
                 }
             });
@@ -867,7 +1014,11 @@ impl App {
 }
 
 fn yn(v: bool) -> &'static str {
-    if v { "yes" } else { "no" }
+    if v {
+        "yes"
+    } else {
+        "no"
+    }
 }
 
 fn warnings_list(ui: &mut egui::Ui, warnings: &[BackendWarning]) {
@@ -881,7 +1032,11 @@ fn warnings_list(ui: &mut egui::Ui, warnings: &[BackendWarning]) {
             "error" => THEME.status_error,
             _ => THEME.status_idle,
         };
-        ui.label(RichText::new(format!("{}: {}", w.title, w.detail)).small().color(color));
+        ui.label(
+            RichText::new(format!("{}: {}", w.title, w.detail))
+                .small()
+                .color(color),
+        );
     }
 }
 
@@ -894,14 +1049,22 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let active_id = self.status.as_ref().map(|s| s.active_job_id.clone()).unwrap_or_default();
+        let active_id = self
+            .status
+            .as_ref()
+            .map(|s| s.active_job_id.clone())
+            .unwrap_or_default();
         let live: Option<JobDetail> = if !active_id.is_empty() {
             match &self.detail {
                 Some(d) if d.job.id == active_id => Some(d.clone()),
-                _ => self.jobs.iter().find(|j| j.id == active_id).map(|j| JobDetail {
-                    job: j.clone(),
-                    log_tail: Vec::new(),
-                }),
+                _ => self
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == active_id)
+                    .map(|j| JobDetail {
+                        job: j.clone(),
+                        log_tail: Vec::new(),
+                    }),
             }
         } else {
             self.detail.clone()
@@ -928,17 +1091,20 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::symmetric(12, 8)),
             )
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    if let Some(action) = self.gen.show(ui, self.status.as_ref(), live.as_ref()) {
-                        match action {
-                            GenerateAction::Generate(req) => self.api.create(&req),
-                            GenerateAction::Plan(req) => self.api.plan(&req),
-                            GenerateAction::RenderPlan(req) => self.api.render_plan(&req),
-                            GenerateAction::Download(id) => self.api.download_model(&id),
-                            GenerateAction::CancelDownload(id) => self.api.cancel_download(&id),
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(action) = self.gen.show(ui, self.status.as_ref(), live.as_ref())
+                        {
+                            match action {
+                                GenerateAction::Generate(req) => self.api.create(&req),
+                                GenerateAction::Plan(req) => self.api.plan(&req),
+                                GenerateAction::RenderPlan(req) => self.api.render_plan(&req),
+                                GenerateAction::Download(id) => self.api.download_model(&id),
+                                GenerateAction::CancelDownload(id) => self.api.cancel_download(&id),
+                            }
                         }
-                    }
-                });
+                    });
             });
 
         egui::CentralPanel::default()
@@ -953,11 +1119,11 @@ impl eframe::App for App {
                     ui.label(THEME.muted(format!("{}", self.jobs.len())));
                     if let Some((ok, msg)) = self.toast.clone() {
                         ui.separator();
-                        ui.label(
-                            RichText::new(msg)
-                                .small()
-                                .color(if ok { THEME.status_ok } else { THEME.status_error }),
-                        );
+                        ui.label(RichText::new(msg).small().color(if ok {
+                            THEME.status_ok
+                        } else {
+                            THEME.status_error
+                        }));
                     }
                 });
                 ui.add_space(2.0);
@@ -986,20 +1152,24 @@ impl eframe::App for App {
                         .as_ref()
                         .map(|s| s.experimental_score_edit)
                         .unwrap_or(false);
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        action = self.detail_view.show(
-                            ui,
-                            detail,
-                            self.waveform.as_ref(),
-                            self.markers.as_ref(),
-                            &mut self.audio,
-                            &self.api.base,
-                            &children,
-                            experimental,
-                        );
-                    });
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            action = self.detail_view.show(
+                                ui,
+                                detail,
+                                self.waveform.as_ref(),
+                                self.markers.as_ref(),
+                                &mut self.audio,
+                                &self.api.base,
+                                &children,
+                                experimental,
+                            );
+                        });
                 } else {
-                    ui.label(THEME.muted("Select a song above to inspect its provenance, plan, audio and log."));
+                    ui.label(THEME.muted(
+                        "Select a song above to inspect its provenance, plan, audio and log.",
+                    ));
                 }
                 if let Some(act) = action {
                     match act {
@@ -1016,6 +1186,22 @@ impl eframe::App for App {
                         DetailAction::Cancel => {
                             if let Some(id) = self.selected.clone() {
                                 self.api.cancel(&id);
+                            }
+                        }
+                        DetailAction::RequestSavePoint => {
+                            if let Some(id) = self.selected.clone() {
+                                self.detail_view.save_point_pending = true;
+                                self.api.save_point(&id);
+                            }
+                        }
+                        DetailAction::CancelDiscard => {
+                            if let Some(id) = self.selected.clone() {
+                                self.api.cancel_mode(&id, "discard", None);
+                            }
+                        }
+                        DetailAction::ConfirmCancelSave(samples) => {
+                            if let Some(id) = self.selected.clone() {
+                                self.api.cancel_mode(&id, "save", Some(samples as i64));
                             }
                         }
                         DetailAction::Delete => {
@@ -1073,7 +1259,11 @@ fn main() {
         let _ = style.set_property("display", "block");
         let runner = eframe::WebRunner::new();
         if let Err(err) = runner
-            .start(canvas, web_options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+            .start(
+                canvas,
+                web_options,
+                Box::new(|cc| Ok(Box::new(App::new(cc)))),
+            )
             .await
         {
             log::error!("failed to start egui app: {err:?}");
@@ -1088,7 +1278,9 @@ pub fn download_url(url: &str, filename: &str) {
     let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
         return;
     };
-    let Ok(el) = doc.create_element("a") else { return };
+    let Ok(el) = doc.create_element("a") else {
+        return;
+    };
     let Ok(anchor) = el.dyn_into::<web_sys::HtmlAnchorElement>() else {
         return;
     };
