@@ -1,7 +1,7 @@
 use egui::{RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 
-use super::{fmt_clock, state_color, state_label, COL_MUTED, THEME};
+use super::{fmt_bytes, fmt_clock, state_color, state_label, COL_MUTED, THEME};
 use crate::api::Job;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,10 +123,11 @@ impl LibraryView {
             .column(Column::exact(86.0))
             .column(Column::exact(110.0))
             .column(Column::exact(58.0))
+            .column(Column::exact(72.0))
             .column(Column::exact(52.0))
             .header(20.0, |mut header| {
                 for label in [
-                    "Status", "Caption", "Seed", "BPM/Key", "Length", "Steps", "LM/DiT/Total", "Tokens", "Time",
+                    "Status", "Caption", "Seed", "BPM/Key", "Length", "Steps", "LM/DiT/Total", "Tokens", "Checkpoint", "Time",
                 ] {
                     header.col(|ui| {
                         ui.label(RichText::new(label).small().strong().color(COL_MUTED));
@@ -185,6 +186,14 @@ impl LibraryView {
                     });
                     row.col(|ui| {
                         ui.label(RichText::new(job.music_tokens.to_string()).monospace().small());
+                    });
+                    row.col(|ui| {
+                        let text = if job.has_checkpoint {
+                            fmt_bytes(job.checkpoint_bytes)
+                        } else {
+                            "—".to_string()
+                        };
+                        ui.label(RichText::new(text).monospace().small());
                     });
                     row.col(|ui| {
                         ui.label(

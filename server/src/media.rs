@@ -162,6 +162,77 @@ pub fn waveform_from_wav(path: &Path, buckets: usize) -> io::Result<Waveform> {
     })
 }
 
+/// Waveform of a partially committed float32 stereo stream (48 kHz).
+/// Reads only the first `frames * 8` bytes; non-finite values count as zero.
+pub fn waveform_from_f32(
+    path: &Path,
+    buckets: usize,
+    max_samples: Option<u64>,
+) -> io::Result<Waveform> {
+    let len = fs::metadata(path)?.len();
+    let file_frames = len / 8;
+    let frames = match max_samples {
+        Some(n) => file_frames.min(n),
+        None => file_frames,
+    };
+    let buckets = if buckets == 0 { 600 } else { buckets.min(4096) };
+    let mut peaks = vec![0f32; buckets];
+    if frames == 0 {
+        return Ok(Waveform {
+            sample_rate: 48_000,
+            duration_seconds: 0.0,
+            peaks,
+        });
+    }
+    let f = fs::File::open(path)?;
+    let mut reader = BufReader::with_capacity(8 * 4096, f);
+    let mut buf = vec![0u8; 8 * 4096];
+    let mut carry: Vec<u8> = Vec::new();
+    let mut frame: u64 = 0;
+    while frame < frames {
+        let want = ((frames - frame).min(4096) as usize) * 8;
+        let n = reader.read(&mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        carry.extend_from_slice(&buf[..n]);
+        let readable = carry.len() / 8;
+        for i in 0..readable {
+            if frame >= frames {
+                break;
+            }
+            let base = i * 8;
+            let l = f32::from_le_bytes([
+                carry[base],
+                carry[base + 1],
+                carry[base + 2],
+                carry[base + 3],
+            ])
+            .abs();
+            let r = f32::from_le_bytes([
+                carry[base + 4],
+                carry[base + 5],
+                carry[base + 6],
+                carry[base + 7],
+            ])
+            .abs();
+            let peak =
+                (if l.is_finite() { l } else { 0.0 }).max(if r.is_finite() { r } else { 0.0 });
+            let b = (((frame * buckets as u64) / frames) as usize).min(buckets - 1);
+            if peak > peaks[b] {
+                peaks[b] = peak.min(1.0);
+            }
+            frame += 1;
+        }
+        carry.drain(0..readable * 8);
+    }
+    Ok(Waveform {
+        sample_rate: 48_000,
+        duration_seconds: frames as f64 / 48_000.0,
+        peaks,
+    })
+}
+
 /// Per-bucket (min,max) for a dense waveform, computed in one streaming pass.
 pub fn minmax_peaks(path: &Path, buckets: usize) -> io::Result<(Vec<f32>, Vec<f32>, i32, f64)> {
     let info = read_wav_header(path)?;
@@ -217,6 +288,113 @@ pub fn minmax_peaks(path: &Path, buckets: usize) -> io::Result<(Vec<f32>, Vec<f3
         info.sample_rate as i32,
         frames as f64 / f64::from(info.sample_rate),
     ))
+}
+
+/// Clip and silence markers for a partially committed float32 stereo stream (48 kHz).
+pub fn clip_markers_from_f32(path: &Path) -> io::Result<ClipMarkers> {
+    let len = fs::metadata(path)?.len();
+    let frames = len / 8;
+    let sample_rate = 48_000u32;
+    let mut out = ClipMarkers {
+        sample_rate: sample_rate as i32,
+        clips: Vec::new(),
+        silences: Vec::new(),
+    };
+    if frames == 0 {
+        return Ok(out);
+    }
+    let secs = |n: u64| n as f64 / f64::from(sample_rate);
+    let f = fs::File::open(path)?;
+    let mut reader = BufReader::with_capacity(8 * 4096, f);
+    let mut buf = vec![0u8; 8 * 4096];
+    let mut carry: Vec<u8> = Vec::new();
+    let window_frames = ((f64::from(sample_rate) * SILENT_WINDOW) as u64).max(1);
+    let mut frame: u64 = 0;
+    let mut in_clip = false;
+    let mut silent_start: i64 = -1;
+    let mut window_peak = 0f32;
+    let mut window_count = 0u64;
+    let mut window_start_frame = 0u64;
+    while frame < frames {
+        let want = ((frames - frame).min(4096) as usize) * 8;
+        let n = reader.read(&mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        carry.extend_from_slice(&buf[..n]);
+        let readable = carry.len() / 8;
+        for i in 0..readable {
+            if frame >= frames {
+                break;
+            }
+            let base = i * 8;
+            let l = f32::from_le_bytes([
+                carry[base],
+                carry[base + 1],
+                carry[base + 2],
+                carry[base + 3],
+            ])
+            .abs();
+            let r = f32::from_le_bytes([
+                carry[base + 4],
+                carry[base + 5],
+                carry[base + 6],
+                carry[base + 7],
+            ])
+            .abs();
+            let peak =
+                (if l.is_finite() { l } else { 0.0 }).max(if r.is_finite() { r } else { 0.0 });
+            if peak > window_peak {
+                window_peak = peak;
+            }
+            if peak >= CLIP_THRESHOLD {
+                if !in_clip {
+                    out.clips.push(secs(frame));
+                    in_clip = true;
+                }
+            } else {
+                in_clip = false;
+            }
+            window_count += 1;
+            frame += 1;
+            if window_count >= window_frames {
+                if window_peak < SILENT_PEAK {
+                    if silent_start < 0 {
+                        silent_start = window_start_frame as i64;
+                    }
+                } else if silent_start >= 0 {
+                    let start = silent_start as u64;
+                    if secs(window_start_frame + window_count - start) >= MIN_SILENCE_SECS {
+                        out.silences
+                            .push([secs(start), secs(window_start_frame + window_count)]);
+                    }
+                    silent_start = -1;
+                }
+                window_peak = 0.0;
+                window_count = 0;
+                window_start_frame = frame;
+            }
+        }
+        carry.drain(0..readable * 8);
+    }
+    if window_count > 0 {
+        let end = window_start_frame + window_count;
+        if window_peak < SILENT_PEAK {
+            if silent_start < 0 {
+                silent_start = window_start_frame as i64;
+            }
+        } else if silent_start >= 0 {
+            let start = silent_start as u64;
+            if secs(end - start) >= MIN_SILENCE_SECS {
+                out.silences.push([secs(start), secs(end)]);
+            }
+            silent_start = -1;
+        }
+    }
+    if silent_start >= 0 && secs(frame - silent_start as u64) >= MIN_SILENCE_SECS {
+        out.silences.push([secs(silent_start as u64), secs(frame)]);
+    }
+    Ok(out)
 }
 
 /// Finds clipped runs (start seconds) and silent regions in one streaming pass.
@@ -391,6 +569,35 @@ mod tests {
         assert_eq!(wf.peaks.len(), 100);
         let max_peak = wf.peaks.iter().fold(0f32, |a, b| a.max(*b));
         assert!((0.3..=0.6).contains(&max_peak), "max peak = {max_peak}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waveform_from_f32_grows_with_committed_prefix() {
+        let dir = std::env::temp_dir().join(format!("kb-wf32-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stream.f32");
+        let mut bytes = Vec::new();
+        for f in 0..4800u32 {
+            let amp = ((f as f64) * 0.05).sin() as f32 * 0.5;
+            bytes.extend_from_slice(&amp.to_le_bytes());
+            bytes.extend_from_slice(&amp.to_le_bytes());
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let full = waveform_from_f32(&path, 100, None).expect("full waveform");
+        assert_eq!(full.sample_rate, 48_000);
+        assert!((full.duration_seconds - 0.1).abs() < 1e-6);
+        assert_eq!(full.peaks.len(), 100);
+        let partial = waveform_from_f32(&path, 100, Some(2400)).expect("partial waveform");
+        assert!((partial.duration_seconds - 0.05).abs() < 1e-6);
+        let max_partial = partial.peaks.iter().fold(0f32, |a, b| a.max(*b));
+        assert!(
+            (0.3..=0.6).contains(&max_partial),
+            "max peak = {max_partial}"
+        );
+        let empty = waveform_from_f32(&path, 100, Some(0)).expect("empty waveform");
+        assert_eq!(empty.duration_seconds, 0.0);
+        assert!(empty.peaks.iter().all(|p| *p == 0.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -15,7 +15,9 @@ import json
 import math
 import os
 import re
+import signal
 import sys
+import threading
 import time
 import wave
 from pathlib import Path
@@ -23,6 +25,16 @@ from pathlib import Path
 SAMPLE_RATE = 48_000
 MAX_COMBINED_CHARS = 3950
 VALID_SAMPLERS = ("euler", "ab3", "midpoint")
+FRAME_RATE = 25
+SAMPLES_PER_FRAME = SAMPLE_RATE // FRAME_RATE
+STREAM_GAIN = 0.45
+CHECKPOINT_SCHEMA = 1
+DEFAULT_CHECKPOINT_INTERVAL = 30.0
+_CANCELLED = threading.Event()
+
+
+def _request_cancel(_signum, _frame):
+    _CANCELLED.set()
 
 
 def parse_args() -> argparse.Namespace:
@@ -53,6 +65,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--plan-only", action="store_true")
     p.add_argument("--plan-out", type=Path, default=None)
     p.add_argument("--plan-input", type=Path, default=None)
+    p.add_argument("--stream", action="store_true")
+    p.add_argument("--checkpoint-interval", type=float, default=DEFAULT_CHECKPOINT_INTERVAL)
+    p.add_argument("--retake-from", type=Path, default=None)
+    p.add_argument("--cut-seconds", type=float, default=None)
+    p.add_argument("--abc-prefix-file", type=Path, default=None)
+    p.add_argument("--score-input", type=Path, default=None)
     return p.parse_args()
 
 
@@ -116,6 +134,122 @@ def valid_wav(path: Path) -> bool:
             return wf.getnframes() > 0 and wf.getframerate() == SAMPLE_RATE
     except Exception:
         return False
+
+
+def job_checkpoint_path(output_dir: Path) -> Path:
+    out = output_dir.resolve()
+    if out.name == "output":
+        return out.parent / "checkpoint.npz"
+    return out / "checkpoint.npz"
+
+
+def save_checkpoint(path: Path, metadata: dict, latent, pending_pcm, music_ids, music_tokens) -> None:
+    import numpy as np
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    meta = dict(metadata)
+    meta["schema"] = CHECKPOINT_SCHEMA
+    tmp = path.with_name(path.stem + f".tmp.{os.getpid()}.npz")
+    np.savez(
+        tmp,
+        metadata=np.array(json.dumps(meta, ensure_ascii=False)),
+        latent=np.asarray(latent, dtype=np.float32),
+        pending_pcm=np.asarray(pending_pcm, dtype=np.float32),
+        music_ids=np.asarray(music_ids, dtype=np.int32),
+        music_tokens=np.asarray(music_tokens, dtype=np.int32),
+    )
+    os.replace(tmp, path)
+
+
+def load_checkpoint(path: Path) -> dict:
+    import numpy as np
+
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"missing checkpoint: {path}")
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            required = ("metadata", "latent", "pending_pcm", "music_ids", "music_tokens")
+            missing = [k for k in required if k not in data.files]
+            if missing:
+                raise ValueError(f"checkpoint missing arrays {missing}")
+            metadata = json.loads(str(data["metadata"].item()))
+            latent = np.asarray(data["latent"], dtype=np.float32)
+            pending = np.asarray(data["pending_pcm"], dtype=np.float32)
+            music_ids = [int(x) for x in np.asarray(data["music_ids"]).reshape(-1)]
+            music_tokens = [int(x) for x in np.asarray(data["music_tokens"]).reshape(-1)]
+    except Exception as exc:
+        raise ValueError(f"invalid checkpoint {path}: {exc}") from exc
+    if not isinstance(metadata, dict) or metadata.get("schema") != CHECKPOINT_SCHEMA:
+        raise ValueError(f"invalid checkpoint metadata schema in {path}")
+    if latent.ndim != 2 or latent.shape[1] != 128:
+        raise ValueError(f"invalid checkpoint latent shape {latent.shape}")
+    if pending.ndim != 2 or pending.shape[1] != 2:
+        raise ValueError(f"invalid checkpoint pending PCM shape {pending.shape}")
+    committed = int(metadata.get("committed_samples", 0))
+    if not 0 <= committed <= latent.shape[0] * SAMPLES_PER_FRAME:
+        raise ValueError("checkpoint committed samples exceed saved latent")
+    if not np.isfinite(latent).all() or not np.isfinite(pending).all():
+        raise ValueError("checkpoint contains non-finite values")
+    if len(music_tokens) > latent.shape[0]:
+        raise ValueError("checkpoint has more music tokens than latent frames")
+    metadata = dict(metadata)
+    metadata["committed_samples"] = committed
+    return {
+        "metadata": metadata,
+        "latent": latent,
+        "pending_pcm": pending,
+        "music_ids": music_ids,
+        "music_tokens": music_tokens,
+    }
+
+
+def load_parent_pcm(parent_dir: Path, end_samples: int):
+    import numpy as np
+
+    song_candidates = [
+        parent_dir / "output" / "001" / "song.wav",
+        parent_dir / "001" / "song.wav",
+    ]
+    raw_candidates = [
+        parent_dir / "output" / "001" / "stream.f32",
+        parent_dir / "001" / "stream.f32",
+    ]
+    song = next((p for p in song_candidates if p.is_file()), song_candidates[0])
+    raw = next((p for p in raw_candidates if p.is_file()), raw_candidates[0])
+    if song.is_file():
+        import soundfile as sf
+
+        with sf.SoundFile(str(song)) as handle:
+            if handle.samplerate != SAMPLE_RATE or handle.channels != 2:
+                raise ValueError("parent audio format mismatch")
+            if len(handle) < end_samples:
+                raise ValueError("parent audio is shorter than the requested prefix")
+            handle.seek(0)
+            audio = handle.read(end_samples, dtype="float32", always_2d=True)
+        return np.ascontiguousarray(audio, dtype=np.float32)
+    if raw.is_file():
+        count = raw.stat().st_size // 8
+        if count < end_samples:
+            raise ValueError("parent committed stream is shorter than the requested prefix")
+        mapping = np.memmap(raw, dtype="<f4", mode="r", shape=(count, 2))
+        return np.array(mapping[:end_samples], dtype=np.float32)
+    raise ValueError(f"parent has no audio in {parent_dir}")
+
+
+def write_wav_exact(pcm, destination: Path) -> float:
+    import numpy as np
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp = destination.with_name(destination.name + f".tmp.{os.getpid()}")
+    with wave.open(str(tmp), "wb") as output:
+        output.setparams((2, 3, SAMPLE_RATE, 0, "NONE", "not compressed"))
+        for start in range(0, len(pcm), SAMPLE_RATE * 4):
+            chunk = np.clip(np.asarray(pcm[start : start + SAMPLE_RATE * 4], dtype=np.float32), -1.0, 1.0)
+            ints = np.rint(chunk * 8388608.0).clip(-8388608, 8388607).astype("<i4")
+            output.writeframesraw(ints.view(np.uint8).reshape(-1, 4)[:, :3].tobytes())
+    os.replace(tmp, destination)
+    return 1.0
 
 
 class LMWorker:
@@ -259,6 +393,7 @@ class LMWorker:
         use_plan: bool,
         use_abc: bool,
         sampling: dict,
+        forced_score: str | None = None,
     ) -> tuple[list[int], dict, str]:
         import torch
 
@@ -266,7 +401,10 @@ class LMWorker:
         worker = self.worker
         _, chat = self._chat(caption, lyrics, use_abc)
         abc_score = ""
-        if use_abc:
+        if forced_score:
+            use_abc = True
+            abc_score = forced_score
+        if use_abc and not forced_score:
             with worker.lock, torch.cuda.device(worker.device):
                 abc_prefix = worker._encode(chat + plan_text + "\n<abc>\n")
                 abc_ids, _, abc_stop = worker._sample_stage_batch(
@@ -315,7 +453,97 @@ class LMWorker:
             raise RuntimeError("language model emitted zero music tokens")
         if not use_plan:
             condition["duration_seconds"] = max(1.0, len(tokens) / 25.0)
+        self.last_abc = abc_score
+        self.last_music_ids = list(music_ids)
         return tokens, condition, plan_source
+
+
+def stream_music_stage(worker, prefix_ids, initial_ids, recipe, limit, seed, on_token, cancelled=None):
+    """Single-sequence music sampling with a callback per sampled token (B=1)."""
+    import torch
+    import torch.nn.functional as F
+
+    module = sys.modules[type(worker).__module__]
+    try:
+        import triton
+    except Exception:
+        triton = module.triton
+    ids = list(initial_ids)
+    full_prefix = list(prefix_ids) + ids
+    remaining = max(0, min(limit - len(ids), worker.context - len(full_prefix) - 8))
+    if remaining <= 0:
+        return ids, "length", None
+    head_weight = worker._head_music
+    row_of = worker.music_row_of
+    window = int(recipe.get("window", 0) or 0)
+    penalty = float(recipe.get("penalty", 1.0))
+    use_penalty = window > 0 and penalty != 1.0
+    ring = None
+    ring_at = 0
+    if use_penalty:
+        ring = torch.full((1, window), -1, dtype=torch.int64, device=worker.device)
+        factor_table = worker._get_factor_table(penalty, window)
+        w_pow = triton.next_power_of_2(window)
+        hist = ids[-window:]
+        if hist:
+            mapped = [row_of.get(int(t), -1) if row_of is not None else int(t) for t in hist]
+            ring[0, : len(mapped)] = torch.tensor(mapped, dtype=torch.int64, device=worker.device)
+            ring_at = len(mapped) % window
+    temperature = max(float(recipe["temperature"]), 1e-5)
+    top_k = int(recipe.get("top_k", 0) or 0)
+    top_p = float(recipe.get("top_p", 1.0) or 1.0)
+    generator = torch.Generator(device=worker.device).manual_seed(int(seed))
+    reason = "length"
+    stop = None
+    hidden = worker._prefill_batch([full_prefix])
+    for step_idx in range(remaining):
+        if cancelled is not None and cancelled():
+            raise InterruptedError
+        logits = F.linear(hidden, head_weight).float()
+        if use_penalty:
+            module._batched_penalty_kernel[(1, w_pow)](
+                logits, ring, factor_table, logits.stride(0), ring.stride(0), window, W=w_pow, num_warps=1
+            )
+        logits.div_(temperature)
+        if 0 < top_k < logits.shape[-1]:
+            top_vals, top_idx = torch.topk(logits, top_k, dim=-1, sorted=True)
+            probs = torch.softmax(top_vals, dim=-1)
+            if top_p < 1.0:
+                cdf = torch.cumsum(probs, dim=-1) - probs
+                keep = cdf < top_p
+                keep[:, 0] = True
+                probs = probs * keep
+                probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            picked_local = torch.multinomial(probs, 1, generator=generator)
+            picked_rows = top_idx.gather(-1, picked_local).squeeze(-1)
+        else:
+            probs = torch.softmax(logits, dim=-1)
+            if top_p < 1.0:
+                s_probs, s_idx = torch.sort(probs, dim=-1, descending=True)
+                cdf = torch.cumsum(s_probs, dim=-1) - s_probs
+                keep = cdf < top_p
+                keep[:, 0] = True
+                s_probs = s_probs * keep
+                s_probs = s_probs / s_probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+                picked_local = torch.multinomial(s_probs, 1, generator=generator)
+                picked_rows = s_idx.gather(-1, picked_local).squeeze(-1)
+            else:
+                picked_rows = torch.multinomial(probs, 1, generator=generator).squeeze(-1)
+        row_id = int(picked_rows.tolist()[0])
+        token = int(worker.music_ids[row_id])
+        ids.append(token)
+        if use_penalty:
+            ring[0, ring_at] = row_id
+            ring_at = (ring_at + 1) % window
+        on_token(token)
+        if token in worker.stops:
+            reason = "stop"
+            stop = token
+            break
+        if step_idx + 1 >= remaining:
+            break
+        hidden = worker._decode_step([token])
+    return ids, reason, stop
 
 
 def apply_plan_edits(plan_input: dict) -> tuple[str, dict, str]:
@@ -387,7 +615,7 @@ def render_dit(
     dit_seed: int,
     steps: int,
     sampler: str,
-) -> tuple[dict, float]:
+) -> tuple[dict, float, "np.ndarray"]:
     import numpy as np
     import torch
     import soundfile as sf
@@ -424,6 +652,7 @@ def render_dit(
             sampler=sampler,
             full_context=True,
         )
+        latents_np = latents.detach().float().cpu().numpy().astype(np.float32, copy=False)
         pcm = dec.decode(latents).float().clamp(-1.0, 1.0).cpu().numpy()
         gpu_peak_mb = int(torch.cuda.max_memory_allocated(dev) // (1024 * 1024))
     gpu_sec = time.perf_counter() - t_render
@@ -466,7 +695,736 @@ def render_dit(
         "gdn_backend": info.get("gdn_backend") or "",
         "conv_backend": info.get("conv_backend") or "",
         "wav_path": str(wav_path),
-    }, gpu_sec
+    }, gpu_sec, latents_np
+
+
+def parse_score_input(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    score = str(raw.get("score") or "").strip()
+    semitones = int(raw.get("semitones") or 0)
+    octaves = int(raw.get("octaves") or 0)
+    if not -12 <= semitones <= 12 or not -2 <= octaves <= 2:
+        raise ValueError("score transposition out of range")
+    from acemusic.cover.transpose import shift_vocal, transpose
+    from acemusic.lm.stages import completed_abc_prefix
+
+    score = transpose(score, semitones)
+    score = shift_vocal(score, octaves)
+    complete = completed_abc_prefix(score + "\n")
+    if not complete:
+        raise ValueError("score needs a K: header and at least one complete bar")
+    return complete
+
+
+class StreamSession:
+    """Windowed DiT/decoder publish loop with checkpointing and provisional PCM."""
+
+    def __init__(
+        self,
+        args: argparse.Namespace,
+        condition: dict,
+        plan_text: str,
+        plan_source: str,
+        *,
+        sampling: dict,
+        abc_score: str = "",
+        user_caption: str = "",
+        lyrics: str = "",
+        music_id_offset: int = 0,
+        music_id_max: int = 0,
+        parent: dict | None = None,
+        parent_dir: Path | None = None,
+        retake_kind: str = "",
+        abc_prefix: str = "",
+    ):
+        import numpy as np
+        import torch
+        from acemusic.backend.pytorch.audio_decoder import AceMusicFlashAudioDecoder
+        from acemusic.backend.pytorch.dit import AceMusicFlashDiT
+        from acemusic.backend.pytorch.dit_noise import seeded_noise
+        from acemusic.timeline import CONTEXT, SAMPLES_PER_FRAME, Timeline
+
+        self.args = args
+        self.condition = condition
+        self.plan_text = plan_text
+        self.plan_source = plan_source
+        self.sampling = sampling
+        self.abc_score = abc_score
+        self.user_caption = user_caption
+        self.lyrics = lyrics
+        self.music_id_offset = int(music_id_offset)
+        self.music_id_max = int(music_id_max)
+        self.parent = parent
+        self.parent_dir = parent_dir.resolve() if parent_dir is not None else None
+        self.retake_kind = retake_kind
+        self.abc_prefix = abc_prefix
+        self.model_dir = args.model_dir.resolve()
+        self.dev = torch.device(args.devices.split(",")[0])
+        self.song_dir = args.output_dir.resolve() / "001"
+        self.song_dir.mkdir(parents=True, exist_ok=True)
+        self.stream_path = self.song_dir / "stream.f32"
+        self.wav_path = self.song_dir / "song.wav"
+        self.checkpoint_path = job_checkpoint_path(args.output_dir)
+        self.dit_seed = int(args.lm_seed if args.dit_seed is None else args.dit_seed)
+        self.timeline = Timeline(16, fixed_window=True)
+        self._context_frames = CONTEXT
+        self._spf = SAMPLES_PER_FRAME
+        self.music_ids: list[int] = []
+        self.tokens: list[int] = []
+        self.prefix_pcm = None
+        self.cut_frame = 0
+        self.prefix_preserved = False
+        self.pcm_scale = STREAM_GAIN
+        self.saved_pcm_scale = None
+        self.last_gain = None
+        if parent is not None and retake_kind == "audio":
+            self._init_fork(parent)
+        self.stream_file = open(self.stream_path, "wb")
+        self.written_samples = 0
+        if self.prefix_pcm is not None:
+            self._write_raw(self.prefix_pcm)
+        if args.dit_shift is not None and not 0.05 <= args.dit_shift <= 10.0:
+            raise ValueError("dit shift must be between 0.05 and 10")
+        t0 = time.perf_counter()
+        with torch.cuda.device(self.dev):
+            self.dit = AceMusicFlashDiT(self.model_dir / "dit", self.dev)
+            self.dec = AceMusicFlashAudioDecoder(self.model_dir / "decoder", self.dev)
+        if args.dit_shift is not None:
+            self.dit.settings["shift"] = float(args.dit_shift)
+        print(
+            f"[ACE-FastInfer] Initialized 1 DiT+AudioDecoder workers on ['{args.devices.split(',')[0]}'] "
+            f"in {time.perf_counter() - t0:.1f}s",
+            flush=True,
+        )
+        try:
+            self.dit.prepare_condition(condition)
+        except Exception:
+            pass
+        max_noise_frames = max(int(args.max_music_tokens), 768)
+        self.abs_noise = seeded_noise(max_noise_frames, self.dit_seed)
+        self.windows = 0
+        self.first_audio_seconds = 0.0
+        self.window_log: list[dict] = []
+        self.last_peak_mb = int(torch.cuda.max_memory_allocated(self.dev) // (1024 * 1024))
+        self.last_checkpoint = time.monotonic()
+        self.checkpoint_interval = float(args.checkpoint_interval)
+        self.started = time.perf_counter()
+
+    def _truncate_ids(self, ids: list[int], frame: int) -> list[int]:
+        if frame <= 0:
+            return []
+        offset, maximum = self.music_id_offset, self.music_id_max
+        if offset <= 0 or maximum <= 0:
+            return list(ids[:frame])
+        count = 0
+        for position, token in enumerate(ids, 1):
+            if offset <= int(token) <= maximum:
+                count += 1
+            if count == frame:
+                return list(ids[:position])
+        raise ValueError("cut exceeds the parent's saved music-token prefix")
+
+    def _init_fork(self, parent: dict) -> None:
+        meta = parent["metadata"]
+        self.pcm_scale = float(meta.get("pcm_scale", STREAM_GAIN) or STREAM_GAIN)
+        frame = int(float(self.args.cut_seconds) * FRAME_RATE)
+        if frame % 2:
+            frame -= 1
+        if frame < 0:
+            raise ValueError("cut must be non-negative")
+        if self.parent_dir is None:
+            raise ValueError("retake requires a parent job directory")
+        latent = parent["latent"]
+        committed = int(meta.get("committed_samples", 0))
+        prefix_samples = frame * self._spf
+        if frame > latent.shape[0] or prefix_samples > committed:
+            raise ValueError("cut lies outside the parent's committed audio")
+        self.timeline.latent = latent[:frame].astype("float32", copy=True)
+        self.timeline.committed = prefix_samples
+        tail_end = min(committed, prefix_samples + self._context_frames * self._spf)
+        old_pcm = load_parent_pcm(self.parent_dir, max(prefix_samples, tail_end))
+        self.timeline.pending = old_pcm[prefix_samples:tail_end].astype("float32", copy=True)
+        self.timeline.retake = True
+        self.prefix_pcm = load_parent_pcm(self.parent_dir, prefix_samples) if prefix_samples else None
+        self.prefix_preserved = True
+        self.cut_frame = frame
+        raw = parent["music_tokens"]
+        self.tokens = [int(x) for x in raw[: min(frame, len(raw))]]
+        self.music_ids = self._truncate_ids(parent["music_ids"], len(self.tokens))
+        if len(self.tokens) < frame:
+            raise ValueError("cut exceeds the parent's saved music tokens")
+
+    def _write_raw(self, pcm) -> None:
+        import numpy as np
+
+        if not len(pcm):
+            return
+        self.stream_file.write(np.ascontiguousarray(pcm, dtype="<f4").tobytes())
+        self.stream_file.flush()
+        self.written_samples += len(pcm)
+
+    def render_ready(self, closed: bool) -> None:
+        import torch
+
+        while not _CANCELLED.is_set():
+            window = self.timeline.next_window(len(self.tokens), closed)
+            if window is None:
+                break
+            self._render_window(window, torch)
+            if closed and window.final:
+                break
+        if _CANCELLED.is_set():
+            raise InterruptedError
+
+    def _render_window(self, window, torch) -> None:
+        import numpy as np
+
+        tokens_window = self.tokens[window.start : window.end]
+        if len(tokens_window) != window.end - window.start:
+            raise ValueError("music tokens do not cover the streaming window")
+        reference = self.timeline.reference(window)
+        noise = self.abs_noise[window.start : window.end].to(self.dev)
+        t0 = time.perf_counter()
+        with torch.cuda.device(self.dev):
+            latent, info = self.dit.generate(
+                tokens_window,
+                self.condition,
+                torch.as_tensor(reference, dtype=torch.float32, device=self.dev),
+                redo=window.redo,
+                steps=self.args.dit_steps,
+                scale=1.0,
+                sampler=self.args.dit_sampler,
+                full_context=False,
+                noise=noise,
+            )
+        dit_seconds = time.perf_counter() - t0
+        self.nfe = int(info.get("nfe") or 0)
+        latent_np = latent.detach().float().cpu().numpy().astype(np.float32, copy=False)
+        pcm_start = int(self.timeline.committed - window.start * self._spf)
+        t0 = time.perf_counter()
+        with torch.cuda.device(self.dev), torch.inference_mode():
+            pcm_t = self.dec.decode(latent, start_sample=pcm_start)
+        pcm = pcm_t.float().clamp(-1.0, 1.0).cpu().numpy().astype(np.float32, copy=False)
+        pcm = np.clip(pcm * np.float32(self.pcm_scale), -1.0, 1.0).astype(np.float32, copy=False)
+        decoder_seconds = time.perf_counter() - t0
+        offset, packet = self.timeline.accept(window, latent_np, pcm, pcm_start=pcm_start, codec_tail=0)
+        if offset != self.written_samples:
+            raise ValueError("timeline packets do not align with the committed stream")
+        self._write_raw(packet)
+        self.windows += 1
+        if self.written_samples and self.first_audio_seconds == 0.0:
+            self.first_audio_seconds = time.perf_counter() - self.started
+        peak_mb = int(torch.cuda.max_memory_allocated(self.dev) // (1024 * 1024))
+        self.last_peak_mb = peak_mb
+        entry = {
+            "window_start": int(window.start),
+            "window_end": int(window.end),
+            "locked": int(window.locked),
+            "redo": int(window.redo),
+            "final": bool(window.final),
+            "committed_samples": int(self.written_samples),
+            "dit_seconds": round(dit_seconds, 3),
+            "decoder_seconds": round(decoder_seconds, 3),
+            "peak_mb": peak_mb,
+        }
+        self.window_log.append(entry)
+        print("[ACE-Stream] " + json.dumps(entry), flush=True)
+        self._maybe_checkpoint()
+
+    def _maybe_checkpoint(self) -> None:
+        now = time.monotonic()
+        if now - self.last_checkpoint >= self.checkpoint_interval:
+            self.save_checkpoint()
+            self.last_checkpoint = now
+
+    def checkpoint_metadata(self) -> dict:
+        return {
+            "condition": self.condition,
+            "caption": self.condition.get("caption") or self.user_caption,
+            "user_caption": self.user_caption,
+            "lyrics": self.lyrics,
+            "plan_text": self.plan_text,
+            "plan_source": self.plan_source,
+            "abc": self.abc_score,
+            "use_abc": bool(self.abc_score),
+            "sampling": self.sampling,
+            "lm_seed": int(self.args.lm_seed),
+            "dit_seed": int(self.dit_seed),
+            "steps": int(self.args.dit_steps),
+            "sampler": self.args.dit_sampler,
+            "dit_shift": self.args.dit_shift,
+            "loudness_target": float(self.args.loudness_target),
+            "context": int(self.args.context),
+            "max_duration": float(self.args.max_duration),
+            "max_music_tokens": int(self.args.max_music_tokens),
+            "max_abc_tokens": int(self.args.max_abc_tokens),
+            "use_plan": bool(self.args.use_plan),
+            "model_path": str(self.model_dir),
+            "streaming": True,
+            "checkpoint_interval_seconds": float(self.checkpoint_interval),
+            "pcm_scale": float(
+                self.saved_pcm_scale if self.saved_pcm_scale is not None else self.pcm_scale
+            ),
+            "wav_gain": self.last_gain,
+            "committed_samples": int(self.timeline.committed),
+            "latent_frames": int(len(self.timeline.latent)),
+            "music_id_offset": int(self.music_id_offset),
+            "music_id_max": int(self.music_id_max),
+            "retake_kind": self.retake_kind,
+            "cut_frame": int(self.cut_frame),
+            "prefix_preserved": bool(self.prefix_preserved),
+            "parent_id": self.parent_dir.name if self.parent_dir is not None else "",
+            "windows": int(self.windows),
+        }
+
+    def save_checkpoint(self) -> None:
+        if len(self.timeline.latent) == 0:
+            return
+        save_checkpoint(
+            self.checkpoint_path,
+            self.checkpoint_metadata(),
+            self.timeline.latent,
+            self.timeline.pending,
+            self.music_ids,
+            self.tokens,
+        )
+
+    def finish_stream(self) -> None:
+        import numpy as np
+
+        begin, pending = self.timeline.finish()
+        if begin != self.written_samples:
+            raise ValueError("timeline finish offset disagrees with committed stream")
+        if len(pending):
+            self._write_raw(np.clip(pending.astype(np.float32), -1.0, 1.0))
+
+    def finalize(self) -> dict:
+        import numpy as np
+
+        self.stream_file.close()
+        pcm = np.fromfile(self.stream_path, dtype="<f4")
+        if pcm.size % 2:
+            raise ValueError("committed stream has an odd sample count")
+        pcm = pcm.reshape(-1, 2)
+        if len(pcm) != self.written_samples:
+            raise ValueError("committed stream length disagrees with timeline")
+        if not np.isfinite(pcm).all() or len(pcm) == 0:
+            raise ValueError("non-finite or empty PCM from streaming decoder")
+        audio_output_target = float(self.args.loudness_target)
+        if not -40.0 <= audio_output_target <= -5.0:
+            raise ValueError("loudness target must be between -40 and -5 LUFS")
+        if self.prefix_preserved:
+            gain = write_wav_exact(pcm, self.wav_path)
+            lufs_pre = None
+        else:
+            from acemusic import audio_output
+
+            audio_output.TARGET_LUFS = audio_output_target
+            gain = 1.0
+            try:
+                gain = float(audio_output.write_wav(pcm, self.wav_path))
+            except Exception:
+                import soundfile as sf
+
+                tmp = self.wav_path.with_name(f"song.tmp.{os.getpid()}.wav")
+                sf.write(str(tmp), np.clip(pcm, -1.0, 1.0), SAMPLE_RATE, subtype="PCM_16")
+                os.replace(tmp, self.wav_path)
+                gain = 1.0
+            lufs_pre = round(audio_output_target - 20.0 * math.log10(gain), 3) if gain > 0 else None
+        if not valid_wav(self.wav_path):
+            raise RuntimeError(f"rendered WAV failed validation: {self.wav_path}")
+        self.last_gain = float(gain)
+        self.saved_pcm_scale = self.pcm_scale if self.prefix_preserved else self.pcm_scale * float(gain)
+        self.stream_path.unlink(missing_ok=True)
+        self.save_checkpoint()
+        dur = round(float(len(pcm)) / float(SAMPLE_RATE), 3)
+        return {
+            "condition": self.condition,
+            "duration_seconds": dur,
+            "gpu_seconds": round(sum(w["dit_seconds"] + w["decoder_seconds"] for w in self.window_log), 3),
+            "gpu_mem_peak_mb": int(self.last_peak_mb),
+            "wav_gain": round(gain, 6),
+            "lufs_pre_master": lufs_pre,
+            "shift": self.dit.settings.get("shift"),
+            "steps": int(self.args.dit_steps),
+            "nfe": int(getattr(self, "nfe", 0) or 0),
+            "sampler": self.args.dit_sampler,
+            "cfg_scale": 1.0,
+            "gdn_backend": getattr(self.dit, "gdn_backend", "") or "",
+            "conv_backend": getattr(self.dit, "conv_backend", "") or "",
+            "wav_path": str(self.wav_path),
+            "streaming": True,
+            "windows": int(self.windows),
+            "window_log": self.window_log,
+            "first_audio_seconds": round(float(self.first_audio_seconds), 3),
+        }
+
+
+def _generate_abc_score(lm, caption, lyrics, plan_text, seed, use_abc, max_abc_tokens, sampling, forced_score):
+    if forced_score:
+        return forced_score, True
+    if not use_abc:
+        return "", False
+    import torch
+
+    _, chat = lm._chat(caption, lyrics, True)
+    worker = lm.worker
+    with worker.lock, torch.cuda.device(worker.device):
+        abc_prefix = worker._encode(chat + plan_text + "\n<abc>\n")
+        abc_ids, _, abc_stop = worker._sample_stage_batch(
+            [abc_prefix], [[]], stage="abc", recipe=sampling["abc"], limits=[max_abc_tokens], seeds=[seed]
+        )[0]
+        score = worker._decode(abc_ids)
+    if abc_stop == "</abc>" and "</abc>" in score and not score.endswith("</abc>"):
+        score = score[: score.index("</abc>") + len("</abc>")]
+    if abc_stop != "</abc>" or not score.endswith("</abc>"):
+        complete = lm.completed_abc_prefix(score)
+        if complete:
+            score = complete + "\n</abc>"
+        else:
+            print("[ACE-Warn] ABC score incomplete; continuing without ABC score", flush=True)
+            return "", False
+    return score, True
+
+
+def run_stream_mode(args, model_dir, output_dir, song_dir, sampling, caption, lyrics):
+    import numpy as np
+    import torch
+
+    model_dir = model_dir.resolve()
+    try:
+        torch.cuda.reset_peak_memory_stats(args.devices.split(",")[0].strip())
+    except Exception:
+        pass
+    started = time.perf_counter()
+    music_condition = None
+    plan_text = ""
+    plan_source = "user_input"
+    abc_score = ""
+    forced_score = None
+    parent = None
+    parent_dir = None
+    retake_kind = ""
+    abc_prefix = ""
+    user_caption = caption
+    lm_seed = int(args.lm_seed)
+    dit_seed = int(args.lm_seed if args.dit_seed is None else args.dit_seed)
+    args.dit_seed = dit_seed
+
+    if args.retake_from is not None:
+        parent_dir = args.retake_from.resolve()
+        candidates = [parent_dir / "checkpoint.npz", parent_dir / "output" / "checkpoint.npz"]
+        cp = next((p for p in candidates if p.is_file()), None)
+        if cp is None:
+            raise FileNotFoundError(f"parent has no checkpoint: {parent_dir}")
+        parent = load_checkpoint(cp)
+        meta = parent["metadata"]
+        retake_kind = "score" if args.abc_prefix_file is not None else "audio"
+        if retake_kind == "audio" and (args.cut_seconds is None):
+            raise ValueError("retake requires --cut-seconds")
+        music_condition = dict(meta.get("condition") or {})
+        plan_text = str(meta.get("plan_text") or "")
+        plan_source = str(meta.get("plan_source") or "cot")
+        caption = str(meta.get("user_caption") or meta.get("caption") or caption)
+        lyrics = str(meta.get("lyrics") or lyrics)
+        user_caption = caption
+        abc_score = str(meta.get("abc") or "")
+        if meta.get("sampling"):
+            sampling = meta["sampling"]
+        if retake_kind == "score":
+            abc_prefix = args.abc_prefix_file.read_text(encoding="utf-8").strip()
+            if not abc_score.startswith(abc_prefix):
+                raise ValueError("score prefix is not a prefix of the parent's stored score")
+
+    lm = LMWorker(model_dir, [d.strip() for d in args.devices.split(",") if d.strip()], args.context)
+    lm_phase = 0.0
+    session = None
+    try:
+        if parent is None:
+            if args.plan_input is not None:
+                plan_input = json.loads(args.plan_input.read_text(encoding="utf-8"))
+                plan_text, music_condition, plan_source = apply_plan_edits(plan_input)
+            else:
+                plan_text, music_condition, _meta = lm.sample_plan(
+                    caption, lyrics, lm_seed, args.max_duration, sampling, args.use_plan
+                )
+                plan_source = music_condition["caption_source"]
+            forced_score = parse_score_input(args.score_input)
+            t0 = time.perf_counter()
+            abc_score, use_abc = _generate_abc_score(
+                lm, caption, lyrics, plan_text, lm_seed, args.use_abc, args.max_abc_tokens, sampling, forced_score
+            )
+            lm_phase += time.perf_counter() - t0
+            music_limit = min(lm.contract.code_generation_budget(args.max_duration), args.max_music_tokens)
+            initial_ids: list[int] = []
+            initial_tokens: list[int] = []
+            id_offset, id_max = int(lm.worker.first_music_id), int(lm.worker.last_music_id)
+        elif retake_kind == "score":
+            t0 = time.perf_counter()
+            _, chat = lm._chat(caption, lyrics, True)
+            worker = lm.worker
+            with worker.lock, torch.cuda.device(worker.device):
+                prefix = worker._encode(chat + plan_text + "\n<abc>\n" + abc_prefix)
+                abc_ids, _, abc_stop = worker._sample_stage_batch(
+                    [prefix], [[]], stage="abc", recipe=sampling["abc"], limits=[args.max_abc_tokens], seeds=[lm_seed]
+                )[0]
+                continuation = worker._decode(abc_ids)
+            score = abc_prefix + continuation
+            if abc_stop == "</abc>" and "</abc>" in score and not score.endswith("</abc>"):
+                score = score[: score.index("</abc>") + len("</abc>")]
+            if abc_stop != "</abc>" or not score.endswith("</abc>"):
+                complete = lm.completed_abc_prefix(score)
+                score = complete + "\n</abc>" if complete else abc_prefix + "\n</abc>"
+            abc_score = score
+            lm_phase += time.perf_counter() - t0
+            music_limit = min(lm.contract.code_generation_budget(args.max_duration), args.max_music_tokens)
+            initial_ids = []
+            initial_tokens = []
+            id_offset, id_max = int(worker.first_music_id), int(worker.last_music_id)
+        else:
+            music_limit = min(lm.contract.code_generation_budget(args.max_duration), args.max_music_tokens)
+            meta = parent["metadata"]
+            id_offset = int(meta.get("music_id_offset") or lm.worker.first_music_id)
+            id_max = int(meta.get("music_id_max") or lm.worker.last_music_id)
+            initial_ids = []
+            initial_tokens = []
+
+        session = StreamSession(
+            args,
+            music_condition,
+            plan_text,
+            plan_source,
+            sampling=sampling,
+            abc_score=abc_score,
+            user_caption=user_caption,
+            lyrics=lyrics,
+            music_id_offset=id_offset,
+            music_id_max=id_max,
+            parent=parent,
+            parent_dir=parent_dir,
+            retake_kind=retake_kind,
+            abc_prefix=abc_prefix,
+        )
+        session.started = started
+        if parent is not None and retake_kind == "audio":
+            initial_ids = list(session.music_ids)
+            lm_seed = int(args.lm_seed)
+        use_abc = bool(abc_score)
+        print(
+            f"[ACE-FastInfer] lm={model_dir / 'lm'} | prompts=1 (stream=True) | devices={args.devices} "
+            f"B=1 ctx={args.context} max_dur={args.max_duration}s dit_steps={args.dit_steps} "
+            f"sampler={args.dit_sampler} checkpoint_interval={args.checkpoint_interval}s",
+            flush=True,
+        )
+        _, chat = lm._chat(user_caption, lyrics, use_abc)
+        prefix_text = (chat + plan_text + "\n<abc>\n" + abc_score + "\n\n") if use_abc else (chat + plan_text + "\n\n")
+        prefix_ids = lm.worker._encode(prefix_text)
+        raw_first, raw_last = int(lm.worker.first_music_id), int(lm.worker.last_music_id)
+
+        def on_token(vocab_id: int) -> None:
+            session.music_ids.append(int(vocab_id))
+            if raw_first <= vocab_id <= raw_last:
+                session.tokens.append(int(vocab_id - raw_first))
+                session.render_ready(closed=False)
+            if _CANCELLED.is_set():
+                raise InterruptedError
+
+        t_lm = time.perf_counter()
+        with torch.inference_mode(), lm.worker.lock, torch.cuda.device(lm.worker.device):
+            stream_music_stage(
+                lm.worker,
+                prefix_ids,
+                list(initial_ids),
+                sampling["music"],
+                music_limit,
+                lm_seed + 1,
+                on_token,
+                cancelled=_CANCELLED.is_set,
+            )
+        session.render_ready(closed=True)
+        session.finish_stream()
+        lm_phase += time.perf_counter() - t_lm
+        total_lm_phase = lm_phase
+        print(
+            f"[ACE-FastInfer] Stream LM complete: 1 songs in {total_lm_phase:.1f}s "
+            f"(mean_tok={len(session.tokens)})",
+            flush=True,
+        )
+        if not music_condition.get("duration_seconds"):
+            music_condition["duration_seconds"] = max(1.0, len(session.tokens) / 25.0)
+        if not args.use_plan:
+            music_condition["duration_seconds"] = max(1.0, len(session.tokens) / 25.0)
+        tokens = session.tokens
+        rendered = session.finalize()
+        session.stream_file = None
+        lm.close()
+        lm = None
+        dit_phase = rendered["gpu_seconds"]
+        total = time.perf_counter() - started
+        detail = rendered.pop("condition")
+        rendered["prompt_id"] = "001"
+        rendered["seed"] = dit_seed
+        rendered["lm_seed"] = lm_seed
+        rendered["music_tokens"] = len(tokens)
+        rendered["condition"] = detail
+        print(
+            f"[ACE-FastInfer] Stage 2 DiT+Dec complete: 1 WAVs in {dit_phase:.1f}s "
+            f"(mean_dur={rendered['duration_seconds']:.1f}s) | total={total:.1f}s",
+            flush=True,
+        )
+        print(
+            f"[ACE-FastInfer-S2] 1/1 idx=001 dur={rendered['duration_seconds']:.1f}s "
+            f"gpu={dit_phase:.1f}s eta=0.0m",
+            flush=True,
+        )
+        cache_path = song_dir / "stage1_tokens.json"
+        rec = {
+            "prompt_id": "001",
+            "seed": lm_seed,
+            "condition": music_condition,
+            "music_tokens": tokens,
+            "music_ids": session.music_ids,
+            "abc": abc_score,
+            "plan_text": plan_text,
+            "plan_source": plan_source,
+            "sampling": sampling,
+        }
+        tmp = cache_path.with_name(cache_path.name + f".tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, cache_path)
+        runtime = {
+            "decoderDtype": "fp32" if os.environ.get("ACEMUSIC_DECODER_HALF") == "0" else "fp16",
+            "compileMode": os.environ.get("ACEMUSIC_COMPILE", "auto"),
+            "encoderBits": int(os.environ.get("ACEMUSIC_ENCODER_BITS", "4") or 4),
+            "lowVram": os.environ.get("ACEMUSIC_LOW_VRAM") == "1",
+            "precision": args.precision or "",
+            "attention": args.attention or "",
+            "kernelFlags": args.kernel_flags or "",
+            "offloadMode": args.offload_mode or "",
+            "causalConv1d": importlib.util.find_spec("causal_conv1d") is not None,
+        }
+        executed = {
+            "model_path": str(model_dir),
+            "lm_seed": lm_seed,
+            "dit_seed": dit_seed,
+            "sampler": args.dit_sampler,
+            "steps": args.dit_steps,
+            "max_duration_s": args.max_duration,
+            "actual_duration_s": rendered["duration_seconds"],
+            "plan_source": plan_source,
+            "tokens": len(tokens),
+            "timings_ms": {
+                "total_ms": round(total * 1000.0, 1),
+                "lm_ms": round(total_lm_phase * 1000.0, 1),
+                "dit_ms": round(dit_phase * 1000.0, 1),
+                "dit_gpu_ms": round(rendered["gpu_seconds"] * 1000.0, 1),
+            },
+            "gain": rendered["wav_gain"],
+            "lufs": rendered.get("lufs_pre_master"),
+            "loudness_target_lufs": args.loudness_target,
+            "gpu_mem_peak_mb": rendered.get("gpu_mem_peak_mb", 0),
+            "warnings": [],
+            "caption": detail["caption"],
+            "lyrics": detail["lyrics"],
+            "planned_caption": detail["caption"],
+            "bpm": detail.get("bpm"),
+            "keyscale": detail.get("keyscale") or "",
+            "timesignature": str(detail.get("timesignature") or ""),
+            "vocal_language": detail.get("vocal_language") or "",
+            "planned_duration_s": detail["duration_seconds"],
+            "guidance": 1.0,
+            "shift": rendered.get("shift"),
+            "context": args.context,
+            "max_music_tokens": args.max_music_tokens,
+            "use_plan": args.use_plan,
+            "use_abc": use_abc,
+            "max_abc_tokens": args.max_abc_tokens,
+            "sampling": {
+                stage: {
+                    "temperature": recipe["temperature"],
+                    "topK": recipe["top_k"],
+                    "topP": recipe["top_p"],
+                    "penalty": recipe["penalty"],
+                    "window": recipe["window"],
+                }
+                for stage, recipe in sampling.items()
+            },
+            "runtime": runtime,
+            "cached_tokens": False,
+            "gdn_backend": rendered.get("gdn_backend") or "",
+            "conv_backend": rendered.get("conv_backend") or "",
+            "nfe": rendered.get("nfe"),
+            "streaming": True,
+            "checkpoint_interval_seconds": args.checkpoint_interval,
+            "retake_kind": retake_kind,
+            "retake_of": parent_dir.name if parent_dir is not None else "",
+            "cut_seconds": round(float(session.cut_frame) / FRAME_RATE, 4),
+            "cut_frame": int(session.cut_frame),
+            "seed": dit_seed,
+        }
+        manifest = {
+            "schema_version": 2,
+            "lm_dir": str(model_dir / "lm"),
+            "count_generated": 1,
+            "use_plan": args.use_plan,
+            "use_abc": use_abc,
+            "max_duration": args.max_duration,
+            "max_music_tokens": args.max_music_tokens,
+            "dit_steps": args.dit_steps,
+            "dit_sampler": args.dit_sampler,
+            "lm_seconds": round(total_lm_phase, 3),
+            "dit_seconds": round(dit_phase, 3),
+            "total_seconds": round(total, 3),
+            "mean_duration_seconds": rendered["duration_seconds"],
+            "streaming": True,
+            "windows": rendered.get("windows", 0),
+            "window_geometry": {
+                "frame_rate": FRAME_RATE,
+                "samples_per_frame": SAMPLES_PER_FRAME,
+                "first_window_frames": 768,
+                "hop_frames": 512,
+                "overlap_frames": 256,
+                "redo_frames": 16,
+            },
+            "window_log": rendered.get("window_log", []),
+            "first_audio_seconds": rendered.get("first_audio_seconds"),
+            "checkpoint_interval_seconds": args.checkpoint_interval,
+            "checkpoint_path": str(session.checkpoint_path),
+            "retake_of": parent_dir.name if parent_dir is not None else "",
+            "cut_seconds": round(float(session.cut_frame) / FRAME_RATE, 4),
+            "cut_frame": int(session.cut_frame),
+            "retake_kind": retake_kind,
+            "executed": executed,
+            "items": [rendered],
+        }
+        output_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = output_dir / "generation_manifest.json"
+        tmp_m = manifest_path.with_name(manifest_path.name + f".tmp.{os.getpid()}")
+        tmp_m.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp_m, manifest_path)
+        meta_path = song_dir / "meta.json"
+        meta_path.write_text(json.dumps(rendered, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    except BaseException:
+        if session is not None:
+            try:
+                if session.stream_file is not None:
+                    session.stream_file.flush()
+                    session.stream_file.close()
+            except Exception:
+                pass
+            try:
+                session.save_checkpoint()
+            except Exception:
+                pass
+        raise
+    finally:
+        if lm is not None:
+            try:
+                lm.close()
+            except Exception:
+                pass
 
 
 def main() -> None:
@@ -490,6 +1448,13 @@ def main() -> None:
         raise ValueError("context must be between 1024 and 16384")
     if args.lm_seed < 0 or (args.dit_seed is not None and args.dit_seed < 0):
         raise ValueError("seeds must be non-negative")
+    if not math.isfinite(args.checkpoint_interval) or not 0 < args.checkpoint_interval <= 3600:
+        raise ValueError("checkpoint_interval must be positive and at most 3600 seconds")
+    if args.retake_from is not None:
+        if not args.stream:
+            args.stream = True
+        if args.cut_seconds is not None and (not math.isfinite(args.cut_seconds) or args.cut_seconds < 0):
+            raise ValueError("cut_seconds must be non-negative")
     model_dir = args.model_dir.resolve()
     lm_dir = model_dir / "lm"
     output_dir = args.output_dir.resolve()
@@ -505,6 +1470,15 @@ def main() -> None:
     t0 = time.perf_counter()
     song_dir = output_dir / "001"
     song_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.stream and not args.plan_only:
+        try:
+            signal.signal(signal.SIGTERM, _request_cancel)
+            signal.signal(signal.SIGINT, _request_cancel)
+        except Exception:
+            pass
+        run_stream_mode(args, model_dir, output_dir, song_dir, sampling, caption, lyrics)
+        return
 
     runtime = {
         "decoderDtype": "fp32" if os.environ.get("ACEMUSIC_DECODER_HALF") == "0" else "fp16",
@@ -574,11 +1548,19 @@ def main() -> None:
     lm_phase = 0.0
     plan_text = ""
     plan_source = "user_input"
+    music_ids: list[int] = []
+    abc_score = ""
+    music_id_offset = 0
+    music_id_max = 0
     if cached is not None:
         tokens = [int(x) for x in cached["music_tokens"]]
         condition = cached["condition"]
         plan_text = cached.get("plan_text") or ""
         plan_source = cached.get("plan_source") or ("cot" if condition.get("caption_source") == "cot" else condition.get("caption_source") or "user_input")
+        music_ids = [int(x) for x in cached.get("music_ids") or []]
+        abc_score = str(cached.get("abc") or "")
+        music_id_offset = int(cached.get("music_id_offset") or 0)
+        music_id_max = int(cached.get("music_id_max") or 0)
         print("[ACE-FastInfer] Cached LM tokens loaded (cached_s1=1)", flush=True)
     else:
         t_lm = time.perf_counter()
@@ -591,6 +1573,9 @@ def main() -> None:
                 caption, lyrics, args.lm_seed, args.max_duration, sampling, args.use_plan
             )
             plan_source = condition["caption_source"]
+        forced_score = parse_score_input(args.score_input)
+        music_id_offset = int(lm.worker.first_music_id)
+        music_id_max = int(lm.worker.last_music_id)
         tokens, condition, plan_source = lm.sample_tokens(
             caption,
             lyrics,
@@ -604,7 +1589,10 @@ def main() -> None:
             args.use_plan,
             args.use_abc,
             sampling,
+            forced_score=forced_score,
         )
+        music_ids = list(getattr(lm, "last_music_ids", []) or [])
+        abc_score = str(getattr(lm, "last_abc", "") or "")
         lm.close()
         lm_phase = time.perf_counter() - t_lm
         rec = {
@@ -612,6 +1600,10 @@ def main() -> None:
             "seed": args.lm_seed,
             "condition": condition,
             "music_tokens": tokens,
+            "music_ids": music_ids,
+            "abc": abc_score,
+            "music_id_offset": music_id_offset,
+            "music_id_max": music_id_max,
             "plan_text": plan_text,
             "plan_source": plan_source,
             "sampling": sampling,
@@ -626,9 +1618,56 @@ def main() -> None:
         )
 
     t_dit = time.perf_counter()
-    rendered, _gpu_sec = render_dit(args, condition, tokens, dit_seed, args.dit_steps, args.dit_sampler)
+    rendered, _gpu_sec, latents_np = render_dit(args, condition, tokens, dit_seed, args.dit_steps, args.dit_sampler)
     dit_phase = time.perf_counter() - t_dit
     total = time.perf_counter() - t0
+    import numpy as _np
+
+    effective_use_abc = bool(args.use_abc or abc_score)
+    committed_frames = int(latents_np.shape[0])
+    checkpoint_meta = {
+        "condition": condition,
+        "caption": condition.get("caption") or caption,
+        "user_caption": caption,
+        "lyrics": lyrics,
+        "plan_text": plan_text,
+        "plan_source": plan_source,
+        "abc": abc_score,
+        "use_abc": effective_use_abc,
+        "sampling": sampling,
+        "lm_seed": int(args.lm_seed),
+        "dit_seed": int(dit_seed),
+        "steps": int(args.dit_steps),
+        "sampler": args.dit_sampler,
+        "dit_shift": args.dit_shift,
+        "loudness_target": float(args.loudness_target),
+        "context": int(args.context),
+        "max_duration": float(args.max_duration),
+        "max_music_tokens": int(args.max_music_tokens),
+        "max_abc_tokens": int(args.max_abc_tokens),
+        "use_plan": bool(args.use_plan),
+        "model_path": str(model_dir),
+        "streaming": False,
+        "checkpoint_interval_seconds": float(args.checkpoint_interval),
+        "pcm_scale": float(rendered["wav_gain"]),
+        "wav_gain": float(rendered["wav_gain"]),
+        "committed_samples": int(committed_frames * SAMPLES_PER_FRAME),
+        "latent_frames": committed_frames,
+        "music_id_offset": int(music_id_offset),
+        "music_id_max": int(music_id_max),
+        "retake_kind": "",
+        "cut_frame": 0,
+        "prefix_preserved": False,
+        "windows": 1,
+    }
+    save_checkpoint(
+        job_checkpoint_path(output_dir),
+        checkpoint_meta,
+        latents_np,
+        _np.empty((0, 2), dtype=_np.float32),
+        music_ids,
+        tokens,
+    )
     detail = rendered.pop("condition")
     rendered["prompt_id"] = "001"
     rendered["seed"] = dit_seed
@@ -674,7 +1713,7 @@ def main() -> None:
         "context": args.context,
         "max_music_tokens": args.max_music_tokens,
         "use_plan": args.use_plan,
-        "use_abc": args.use_abc,
+        "use_abc": effective_use_abc,
         "max_abc_tokens": args.max_abc_tokens,
         "sampling": {
             stage: {
@@ -697,7 +1736,7 @@ def main() -> None:
         "lm_dir": str(lm_dir),
         "count_generated": 1,
         "use_plan": args.use_plan,
-        "use_abc": args.use_abc,
+        "use_abc": effective_use_abc,
         "max_duration": args.max_duration,
         "max_music_tokens": args.max_music_tokens,
         "dit_steps": args.dit_steps,
@@ -706,6 +1745,9 @@ def main() -> None:
         "dit_seconds": round(dit_phase, 3),
         "total_seconds": round(total, 3),
         "mean_duration_seconds": rendered["duration_seconds"],
+        "streaming": False,
+        "checkpoint_interval_seconds": args.checkpoint_interval,
+        "checkpoint_path": str(job_checkpoint_path(output_dir)),
         "executed": executed,
         "items": [rendered],
     }

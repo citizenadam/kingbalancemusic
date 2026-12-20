@@ -12,5 +12,6 @@ rust-embed = "8"
 chrono = "0.4"
 regex = "1"
 fs2 = "0.4"
+futures-util = "0.3"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

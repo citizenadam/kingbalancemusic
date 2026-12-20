@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use egui::RichText;
 
-use api::{Api, ApiEvent, BackendWarning, ClipMarkers, DiagnosticsResponse, Job, JobDetail, Preset, QueueResponse, Status, Waveform};
+use api::{Api, ApiEvent, BackendWarning, ClipMarkers, DiagnosticsResponse, DiskUsage, Job, JobDetail, Preset, QueueResponse, Status, Waveform};
 use audio::AudioPlayer;
 use theme::THEME;
 use views::detail::{DetailAction, DetailView};
@@ -27,6 +27,13 @@ struct Inflight {
     queue: bool,
     presets: bool,
     diagnostics: bool,
+    disk: bool,
+}
+
+#[derive(Clone, Debug)]
+enum DiskAction {
+    CleanJob(String),
+    DeleteJob(String),
 }
 
 pub struct App {
@@ -37,6 +44,8 @@ pub struct App {
     last_poll: f64,
     last_detail_poll: f64,
     last_queue_poll: f64,
+    last_wave_poll: f64,
+    last_disk_poll: f64,
     jobs: Vec<Job>,
     selected: Option<String>,
     detail: Option<JobDetail>,
@@ -53,6 +62,10 @@ pub struct App {
     presets_loaded: bool,
     diag: Option<DiagnosticsResponse>,
     diag_open: bool,
+    disk: Option<DiskUsage>,
+    disk_open: bool,
+    disk_clean_confirm: bool,
+    disk_confirm: Option<DiskAction>,
     audio: AudioPlayer,
     inflight: Inflight,
     toast: Option<(bool, String)>,
@@ -75,6 +88,8 @@ impl App {
             last_poll: 0.0,
             last_detail_poll: -100.0,
             last_queue_poll: -100.0,
+            last_wave_poll: -100.0,
+            last_disk_poll: -100.0,
             jobs: Vec::new(),
             selected: None,
             detail: None,
@@ -91,6 +106,10 @@ impl App {
             presets_loaded: false,
             diag: None,
             diag_open: false,
+            disk: None,
+            disk_open: false,
+            disk_clean_confirm: false,
+            disk_confirm: None,
             audio: AudioPlayer::new(),
             inflight: Inflight {
                 status: true,
@@ -102,6 +121,7 @@ impl App {
                 queue: false,
                 presets: true,
                 diagnostics: false,
+                disk: false,
             },
             toast: None,
             gpu_confirm: false,
@@ -118,11 +138,13 @@ impl App {
         self.markers = None;
         self.waveform_for.clear();
         self.last_detail_poll = -100.0;
+        self.last_wave_poll = -100.0;
     }
 
     fn reset_poll(&mut self) {
         self.last_poll = -100.0;
         self.last_detail_poll = -100.0;
+        self.last_disk_poll = -100.0;
     }
 
     fn drain_events(&mut self) {
@@ -188,12 +210,21 @@ impl App {
                     self.inflight.waveform = false;
                     match res {
                         Ok(w) => {
-                            if self.detail.as_ref().map(|d| d.job.id.as_str()) == Some(id.as_str()) {
+                            if self.selected.as_deref() == Some(id.as_str()) {
                                 self.waveform = Some(w);
                                 self.waveform_for = id;
                             }
                         }
-                        Err(err) => self.toast = Some((false, format!("waveform: {err}"))),
+                        Err(err) => {
+                            let running = self
+                                .detail
+                                .as_ref()
+                                .map(|d| d.job.id == id && d.job.state == "running")
+                                .unwrap_or(false);
+                            if !running {
+                                self.toast = Some((false, format!("waveform: {err}")));
+                            }
+                        }
                     }
                 }
                 ApiEvent::Markers(id, res) => {
@@ -230,9 +261,17 @@ impl App {
                     });
                     self.reset_poll();
                 }
+                ApiEvent::Retaken(res) => match res {
+                    Ok(job) => {
+                        self.toast = Some((true, format!("Retake queued: {}", job.id)));
+                        self.select(job.id);
+                        self.reset_poll();
+                    }
+                    Err(err) => self.toast = Some((false, err)),
+                },
                 ApiEvent::Deleted(res) => {
                     match res {
-                        Ok(id) => {
+                        Ok((id, freed)) => {
                             if self.selected.as_deref() == Some(id.as_str()) {
                                 self.selected = None;
                                 self.detail = None;
@@ -240,11 +279,43 @@ impl App {
                                 self.markers = None;
                                 self.waveform_for.clear();
                             }
-                            self.toast = Some((true, format!("Deleted {id}")));
+                            self.toast = Some((true, format!("Deleted {id} (freed {})", views::fmt_bytes(freed))));
                         }
                         Err(err) => self.toast = Some((false, err)),
                     }
                     self.reset_poll();
+                }
+                ApiEvent::CheckpointCleaned(res) => {
+                    match res {
+                        Ok((id, freed)) => {
+                            self.toast = Some((true, format!("Cleaned checkpoint for {id} (freed {})", views::fmt_bytes(freed))));
+                        }
+                        Err(err) => self.toast = Some((false, err)),
+                    }
+                    self.reset_poll();
+                }
+                ApiEvent::CheckpointsCleaned(res) => {
+                    match res {
+                        Ok(r) => {
+                            self.toast = Some((
+                                true,
+                                format!("Cleaned {} checkpoints (freed {})", r.count, views::fmt_bytes(r.freed_bytes)),
+                            ));
+                        }
+                        Err(err) => self.toast = Some((false, err)),
+                    }
+                    self.reset_poll();
+                }
+                ApiEvent::Disk(res) => {
+                    self.inflight.disk = false;
+                    match res {
+                        Ok(u) => self.disk = Some(u),
+                        Err(err) => {
+                            if self.disk_open {
+                                self.toast = Some((false, format!("disk: {err}")));
+                            }
+                        }
+                    }
                 }
                 ApiEvent::GpuState(res) => match res {
                     Ok(paused) => {
@@ -341,13 +412,24 @@ impl App {
                 self.api.detail(&id);
                 self.last_detail_poll = now;
             }
-            let complete = self
+            let job_view = self
                 .detail
                 .as_ref()
-                .map(|d| d.job.has_audio && d.job.state == "complete")
+                .filter(|d| d.job.id == id)
+                .map(|d| &d.job)
+                .or_else(|| self.jobs.iter().find(|j| j.id == id));
+            let complete = job_view
+                .map(|j| j.has_audio && j.state == "complete")
                 .unwrap_or(false);
-            if complete && self.waveform_for != id && !self.inflight.waveform {
+            let running_stream = job_view
+                .map(|j| j.state == "running" && j.committed_seconds > 0.0)
+                .unwrap_or(false);
+            if complete && (self.waveform_for != id || self.waveform.is_none()) && !self.inflight.waveform {
                 self.inflight.waveform = true;
+                self.api.waveform(&id);
+            } else if running_stream && !self.inflight.waveform && now - self.last_wave_poll >= 1.2 {
+                self.inflight.waveform = true;
+                self.last_wave_poll = now;
                 self.api.waveform(&id);
             }
             if complete && self.markers.is_none() && !self.inflight.markers {
@@ -378,6 +460,47 @@ impl App {
         if !self.presets_loaded && !self.inflight.presets {
             self.inflight.presets = true;
             self.api.presets();
+        }
+        if !self.inflight.disk && now - self.last_disk_poll >= 2.5 {
+            self.inflight.disk = true;
+            self.last_disk_poll = now;
+            self.api.disk();
+        }
+        // Keep live playback in sync with the growing committed audio and the final master.
+        if let Some(id) = self.selected.clone() {
+            if self.audio.loaded(&id) {
+                let info = self
+                    .detail
+                    .as_ref()
+                    .filter(|d| d.job.id == id)
+                    .map(|d| (d.job.state.clone(), d.job.has_audio, d.job.committed_seconds))
+                    .or_else(|| {
+                        self.jobs
+                            .iter()
+                            .find(|j| j.id == id)
+                            .map(|j| (j.state.clone(), j.has_audio, j.committed_seconds))
+                    });
+                if let Some((state, has_audio, committed)) = info {
+                    let playing = self.audio.is_playing(&id);
+                    let ended = self.audio.is_ended(&id);
+                    let pos = self.audio.position(&id);
+                    if state == "complete" && has_audio && !self.audio.is_final(&id) {
+                        self.audio.switch_to_final(&id, &self.api.base, pos, playing || ended);
+                    } else if state == "running" && committed > 0.0 {
+                        let snapshot = self.audio.snapshot_committed(&id);
+                        let near_end = pos >= (snapshot - 0.25).max(0.0);
+                        if committed > snapshot + 0.05 {
+                            if near_end && (playing || ended) {
+                                self.audio.reload_live_at(&id, &self.api.base, pos.max(0.0), committed, true);
+                            } else if near_end {
+                                self.audio.reload_live_at(&id, &self.api.base, pos.max(0.0), committed, false);
+                            } else if snapshot == 0.0 && playing {
+                                self.audio.reload_live_at(&id, &self.api.base, pos.max(0.0), committed, true);
+                            }
+                        }
+                    }
+                }
+            }
         }
         // Honour the A/B loop while playing.
         if let (Some(a), Some(b)) = (self.detail_view.loop_a, self.detail_view.loop_b) {
@@ -431,6 +554,27 @@ impl App {
                     }
                 } else {
                     THEME.pill(ui, "idle", THEME.status_idle);
+                }
+                if let Some(d) = &self.disk {
+                    let free_gb = d.free_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
+                    let used_gb = (d.total_bytes - d.free_bytes) as f32 / (1024.0 * 1024.0 * 1024.0);
+                    let total_gb = d.total_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
+                    if ui
+                        .add(egui::Button::new(
+                            RichText::new(format!("Disk {:.1} GB free", free_gb)).small().color(THEME.text_muted),
+                        ))
+                        .on_hover_text(format!(
+                            "{:.1}/{:.1} GB used · studio runs {:.1} GB · click for breakdown and cleanup",
+                            used_gb,
+                            total_gb,
+                            d.runs_bytes as f32 / (1024.0 * 1024.0 * 1024.0)
+                        ))
+                        .clicked()
+                    {
+                        self.disk_open = !self.disk_open;
+                        self.disk_clean_confirm = false;
+                        self.disk_confirm = None;
+                    }
                 }
                 let paused = s.gpu_paused;
                 let busy = s.busy;
@@ -502,6 +646,164 @@ impl App {
                 }
             });
         self.diag_open = open;
+    }
+
+    fn disk_window(&mut self, ctx: &egui::Context) {
+        if !self.disk_open {
+            return;
+        }
+        let mut open = self.disk_open;
+        let usage = self.disk.clone();
+        let mut refresh = false;
+        let mut clean_all = false;
+        let mut clean_job: Option<String> = None;
+        let mut delete_job: Option<String> = None;
+        egui::Window::new("Disk usage")
+            .open(&mut open)
+            .default_width(620.0)
+            .show(ctx, |ui| {
+                let Some(d) = &usage else {
+                    ui.label(THEME.muted("Loading disk usage…"));
+                    if !self.inflight.disk && !refresh {
+                        refresh = true;
+                    }
+                    return;
+                };
+                let gib = |v: i64| v as f64 / (1024.0 * 1024.0 * 1024.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(THEME.mono(format!(
+                        "{}: {:.1} GB free of {:.1} GB · studio runs {:.1} GB",
+                        d.path,
+                        gib(d.free_bytes),
+                        gib(d.total_bytes),
+                        gib(d.runs_bytes)
+                    )));
+                    if ui.small_button("Refresh").clicked() {
+                        refresh = true;
+                    }
+                });
+                ui.separator();
+                THEME.section_title(ui, "runs/ breakdown");
+                egui::Grid::new("disk_categories").num_columns(2).spacing([18.0, 2.0]).show(ui, |ui| {
+                    for (name, bytes) in [
+                        ("audio + exports", d.categories.audio),
+                        ("checkpoints", d.categories.checkpoints),
+                        ("tokens + manifests", d.categories.tokens_manifests),
+                        ("logs", d.categories.logs),
+                        ("presets + other", d.categories.presets_other),
+                    ] {
+                        ui.label(THEME.muted(name));
+                        ui.label(THEME.mono(views::fmt_bytes(bytes)));
+                        ui.end_row();
+                    }
+                });
+                let cp_total = d.categories.checkpoints;
+                ui.horizontal_wrapped(|ui| {
+                    if cp_total > 0 {
+                        if self.disk_clean_confirm {
+                            if ui
+                                .add(egui::Button::new(RichText::new(format!(
+                                    "Confirm clean all checkpoints (free {})",
+                                    views::fmt_bytes(cp_total)
+                                ))
+                                .color(THEME.status_error)))
+                                .clicked()
+                            {
+                                clean_all = true;
+                                self.disk_clean_confirm = false;
+                            }
+                            if ui.small_button("Cancel").clicked() {
+                                self.disk_clean_confirm = false;
+                            }
+                        } else if ui
+                            .button(format!("Clean all checkpoints (free {})", views::fmt_bytes(cp_total)))
+                            .clicked()
+                        {
+                            self.disk_clean_confirm = true;
+                        }
+                    } else {
+                        ui.label(THEME.muted("No checkpoints stored."));
+                    }
+                });
+                ui.separator();
+                THEME.section_title(ui, "Model weights");
+                for m in &d.models {
+                    ui.horizontal(|ui| {
+                        ui.label(THEME.mono(m.id.clone()));
+                        ui.label(THEME.muted(views::fmt_bytes(m.bytes)));
+                    });
+                }
+                ui.separator();
+                THEME.section_title(ui, "Largest songs");
+                egui::ScrollArea::vertical().max_height(230.0).show(ui, |ui| {
+                    for job in &d.largest_jobs {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(THEME.mono(job.id.clone()));
+                            ui.label(THEME.muted(format!("{} · {}", job.state, views::fmt_bytes(job.bytes))));
+                            if job.checkpoint_bytes > 0 {
+                                ui.label(THEME.muted(format!("checkpoint {}", views::fmt_bytes(job.checkpoint_bytes))));
+                            }
+                            let busy = job.state == "running" || job.state == "queued";
+                            if !busy {
+                                let clean_confirm = matches!(&self.disk_confirm, Some(DiskAction::CleanJob(id)) if id == &job.id);
+                                if clean_confirm {
+                                    if ui
+                                        .small_button(format!("Confirm clean (free {})", views::fmt_bytes(job.checkpoint_bytes)))
+                                        .clicked()
+                                    {
+                                        clean_job = Some(job.id.clone());
+                                        self.disk_confirm = None;
+                                    }
+                                    if ui.small_button("Cancel").clicked() {
+                                        self.disk_confirm = None;
+                                    }
+                                } else if job.checkpoint_bytes > 0 && ui.small_button("Clean checkpoint").clicked() {
+                                    self.disk_confirm = Some(DiskAction::CleanJob(job.id.clone()));
+                                }
+                                let delete_confirm = matches!(&self.disk_confirm, Some(DiskAction::DeleteJob(id)) if id == &job.id);
+                                if delete_confirm {
+                                    if ui
+                                        .small_button(format!("Confirm delete (free {})", views::fmt_bytes(job.bytes)))
+                                        .clicked()
+                                    {
+                                        delete_job = Some(job.id.clone());
+                                        self.disk_confirm = None;
+                                    }
+                                    if ui.small_button("Cancel").clicked() {
+                                        self.disk_confirm = None;
+                                    }
+                                } else if ui.small_button("Delete song").clicked() {
+                                    self.disk_confirm = Some(DiskAction::DeleteJob(job.id.clone()));
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+        self.disk_open = open;
+        if refresh {
+            self.last_disk_poll = -100.0;
+            if !self.inflight.disk {
+                self.inflight.disk = true;
+                self.api.disk();
+            }
+        }
+        if let Some(id) = clean_job {
+            self.api.clean_checkpoint(&id);
+        }
+        if let Some(id) = delete_job {
+            self.api.delete(&id);
+            if self.selected.as_deref() == Some(id.as_str()) {
+                self.selected = None;
+                self.detail = None;
+                self.waveform = None;
+                self.markers = None;
+                self.waveform_for.clear();
+            }
+        }
+        if clean_all {
+            self.api.clean_all_checkpoints();
+        }
     }
 
     fn queue_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -647,6 +949,17 @@ impl eframe::App for App {
                 THEME.hairline(ui);
                 let mut action: Option<DetailAction> = None;
                 if let Some(detail) = &self.detail {
+                    let children: Vec<Job> = self
+                        .jobs
+                        .iter()
+                        .filter(|j| j.retake_of == detail.job.id)
+                        .cloned()
+                        .collect();
+                    let experimental = self
+                        .status
+                        .as_ref()
+                        .map(|s| s.experimental_score_edit)
+                        .unwrap_or(false);
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         action = self.detail_view.show(
                             ui,
@@ -655,6 +968,8 @@ impl eframe::App for App {
                             self.markers.as_ref(),
                             &mut self.audio,
                             &self.api.base,
+                            &children,
+                            experimental,
                         );
                     });
                 } else {
@@ -667,6 +982,11 @@ impl eframe::App for App {
                                 self.api.rerender(&id, &req);
                             }
                         }
+                        DetailAction::Retake(req) => {
+                            if let Some(id) = self.selected.clone() {
+                                self.api.retake(&id, &req);
+                            }
+                        }
                         DetailAction::Cancel => {
                             if let Some(id) = self.selected.clone() {
                                 self.api.cancel(&id);
@@ -677,12 +997,19 @@ impl eframe::App for App {
                                 self.api.delete(&id);
                             }
                         }
+                        DetailAction::CleanCheckpoint => {
+                            if let Some(id) = self.selected.clone() {
+                                self.api.clean_checkpoint(&id);
+                            }
+                        }
+                        DetailAction::SelectJob(id) => self.select(id),
                         DetailAction::LoadIntoForm(job) => self.gen.load_from_job(&job),
                     }
                 }
             });
 
         self.diagnostics_window(&ctx);
+        self.disk_window(&ctx);
     }
 }
 

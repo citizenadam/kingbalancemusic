@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use regex::Regex;
@@ -97,6 +98,8 @@ pub struct Manager {
     pub devices: String,
     pub script: PathBuf,
     pub cwd: PathBuf,
+    pub experimental_score_edit: bool,
+    disk_cache: Mutex<Option<(Instant, DiskUsage)>>,
 }
 
 fn now_rfc3339() -> String {
@@ -247,6 +250,47 @@ fn validate_sampling(s: &Option<SamplingRequest>) -> Result<(), String> {
     validate_recipe("plan", &s.plan)?;
     validate_recipe("abc", &s.abc)?;
     validate_recipe("music", &s.music)
+}
+
+pub fn validate_checkpoint_interval(raw: Option<f64>) -> Result<f64, String> {
+    let v = raw.unwrap_or(30.0);
+    if !v.is_finite() || v <= 0.0 || v > 3600.0 {
+        return Err("checkpointIntervalSeconds must be a positive number up to 3600".into());
+    }
+    Ok(v)
+}
+
+pub fn validate_score_text(score: &str) -> Result<(), String> {
+    let trimmed = score.trim();
+    if trimmed.is_empty() {
+        return Err("score is empty".into());
+    }
+    let Some(k_pos) = trimmed.find("K:") else {
+        return Err("score needs a K: header and at least one complete bar".into());
+    };
+    let after_k = match trimmed[k_pos..].split_once('\n') {
+        Some((_, rest)) => rest,
+        None => "",
+    };
+    if after_k.trim().is_empty() {
+        return Err("score needs a K: header and at least one complete bar".into());
+    }
+    let has_bar = after_k.contains('|') || after_k.contains(']') || after_k.contains(':');
+    if !has_bar {
+        return Err("score needs a K: header and at least one complete bar".into());
+    }
+    Ok(())
+}
+
+pub fn score_prefix_boundary(prefix: &str) -> bool {
+    let t = prefix.trim_end();
+    if t.ends_with('|') || t.ends_with(']') || t.ends_with(':') {
+        return true;
+    }
+    match t.rsplit_once('\n') {
+        Some((_, last)) => last.trim_start().starts_with("K:") && t.contains('\n'),
+        None => t.starts_with("K:") && t.len() > 2,
+    }
 }
 
 pub fn sampling_arg(s: &Option<SamplingRequest>) -> String {
@@ -436,7 +480,7 @@ struct ManifestExecuted {
     #[serde(default)]
     conv_backend: String,
     #[serde(default)]
-    nfe: i32,
+    nfe: Option<i32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -447,6 +491,12 @@ struct ManifestFile {
     dit_seconds: f64,
     #[serde(default)]
     total_seconds: f64,
+    #[serde(default)]
+    streaming: bool,
+    #[serde(default)]
+    windows: i32,
+    #[serde(default)]
+    first_audio_seconds: Option<f64>,
     #[serde(default)]
     executed: Option<ManifestExecuted>,
     #[serde(default)]
@@ -510,6 +560,7 @@ impl Manager {
         python: PathBuf,
         devices: String,
         cwd: PathBuf,
+        experimental_score_edit: bool,
     ) -> Self {
         let model_dirs = if model_dirs.is_empty() {
             vec![PathBuf::from("./models/king-balance-preview")]
@@ -533,6 +584,8 @@ impl Manager {
             devices,
             script,
             cwd,
+            experimental_score_edit,
+            disk_cache: Mutex::new(None),
         }
     }
 
@@ -615,6 +668,12 @@ impl Manager {
             if !(1024..=16384).contains(&job.context) {
                 job.context = 10240;
             }
+            if !job.checkpoint_interval_seconds.is_finite()
+                || job.checkpoint_interval_seconds <= 0.0
+                || job.checkpoint_interval_seconds > 3600.0
+            {
+                job.checkpoint_interval_seconds = 30.0;
+            }
             self.refresh_artifacts(&mut job);
             st.jobs.insert(job.id.clone(), job);
         }
@@ -625,6 +684,57 @@ impl Manager {
         job.has_audio = file_exists(&out.join("001").join("song.wav"));
         job.has_tokens = file_exists(&out.join("001").join("stage1_tokens.json"));
         job.has_plan = file_exists(&out.join("plan.json"));
+        let cp = self.job_dir(&job.id).join("checkpoint.npz");
+        job.has_checkpoint = file_exists(&cp);
+        job.checkpoint_bytes = fs::metadata(&cp).map(|m| m.len() as i64).unwrap_or(0);
+        if !job.has_checkpoint {
+            job.checkpoint_bytes = 0;
+        }
+        job.dir_bytes = dir_size(&self.job_dir(&job.id));
+    }
+
+    pub fn checkpoint_path(&self, id: &str) -> PathBuf {
+        self.job_dir(id).join("checkpoint.npz")
+    }
+
+    pub fn stream_path(&self, id: &str) -> PathBuf {
+        self.output_dir(id).join("001").join("stream.f32")
+    }
+
+    pub fn job_state(&self, id: &str) -> Option<String> {
+        let st = self.state.lock().unwrap();
+        st.jobs.get(id).map(|j| j.state.clone())
+    }
+
+    fn sync_partial_stream_stats(&self, job: &mut Job) {
+        let out = self.output_dir(&job.id);
+        if !file_exists(&out.join("001").join("song.wav")) {
+            let raw = self.stream_path(&job.id);
+            if let Ok(md) = fs::metadata(&raw) {
+                let secs = (md.len() as f64 / 8.0) / 48_000.0;
+                if secs >= job.committed_seconds {
+                    job.committed_seconds = secs;
+                }
+                job.stream_buffer_seconds = job.committed_seconds;
+            }
+        } else if job.duration_seconds > 0.0 {
+            job.committed_seconds = job.duration_seconds;
+            job.stream_buffer_seconds = job.committed_seconds;
+        }
+        self.refresh_artifacts(job);
+    }
+
+    pub fn job_committed_samples(&self, id: &str) -> (i64, String) {
+        let st = self.state.lock().unwrap();
+        st.jobs
+            .get(id)
+            .map(|j| {
+                (
+                    (j.committed_seconds * 48_000.0).round() as i64,
+                    j.state.clone(),
+                )
+            })
+            .unwrap_or((0, String::new()))
     }
 
     pub fn write_job_file(&self, job: &Job) -> std::io::Result<()> {
@@ -872,12 +982,15 @@ impl Manager {
     }
 
     fn set_download_state(&self, id: &str, state: &str, message: String) {
-        let mut st = self.state.lock().unwrap();
-        if let Some(slot) = st.downloads.get_mut(id) {
-            slot.state = state.into();
-            slot.message = message;
-            slot.pid = None;
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(slot) = st.downloads.get_mut(id) {
+                slot.state = state.into();
+                slot.message = message;
+                slot.pid = None;
+            }
         }
+        self.invalidate_disk_cache();
     }
 
     pub fn cancel_download(&self, id: &str) -> Result<(), String> {
@@ -936,12 +1049,35 @@ impl Manager {
         if !valid_attention(&req.attention) {
             return Err("attention must be auto, sdpa or flash-attn".into());
         }
+        let checkpoint_interval = validate_checkpoint_interval(req.checkpoint_interval_seconds)?;
+        let streaming = req.streaming.unwrap_or(true);
+        let score_text = req.score.trim().to_string();
+        let mut score_semitones = 0i32;
+        let mut score_octaves = 0i32;
+        if !score_text.is_empty() {
+            if !self.experimental_score_edit {
+                return Err("score editing is experimental and disabled on this server".into());
+            }
+            score_semitones = req.score_semitones.unwrap_or(0);
+            score_octaves = req.score_octaves.unwrap_or(0);
+            if !(-12..=12).contains(&score_semitones) {
+                return Err("scoreSemitones must be between -12 and 12".into());
+            }
+            if !(-2..=2).contains(&score_octaves) {
+                return Err("scoreOctaves must be between -2 and 2".into());
+            }
+            validate_score_text(&score_text)?;
+        }
         let def = self.defaults();
         let mut job = Job {
             id: new_job_id(),
             state: STATE_QUEUED.into(),
             stage: STAGE_QUEUED.into(),
-            stage_detail: "Queued".into(),
+            stage_detail: if streaming {
+                "Queued (streaming)".into()
+            } else {
+                "Queued".into()
+            },
             caption,
             lyrics: req.lyrics.clone(),
             seed: def.seed,
@@ -954,13 +1090,19 @@ impl Manager {
             max_music_tokens: def.max_music_tokens,
             max_abc_tokens: 8192,
             use_plan: def.use_plan,
-            use_abc: def.use_abc,
+            use_abc: def.use_abc || !score_text.is_empty(),
             model_path: model_path.to_string_lossy().into_owned(),
             precision: req.precision.clone(),
             attention: req.attention.clone(),
             kernel_flags: flags,
             offload_mode: req.offload_mode.clone(),
             created_at: now_rfc3339(),
+            streaming,
+            checkpoint_interval_seconds: checkpoint_interval,
+            score: score_text.clone(),
+            score_semitones,
+            score_octaves,
+            experimental: !score_text.is_empty(),
             ..Default::default()
         };
         if let Some(seed) = req.seed {
@@ -1100,6 +1242,7 @@ impl Manager {
             model_path: model_path.to_string_lossy().into_owned(),
             created_at: now_rfc3339(),
             plan_only: true,
+            checkpoint_interval_seconds: 30.0,
             ..Default::default()
         };
         if let Some(seed) = req.seed {
@@ -1158,6 +1301,23 @@ impl Manager {
                 model_path.display()
             ));
         }
+        let score_text = req.score.trim().to_string();
+        let mut score_semitones = 0i32;
+        let mut score_octaves = 0i32;
+        if !score_text.is_empty() {
+            if !self.experimental_score_edit {
+                return Err("score editing is experimental and disabled on this server".into());
+            }
+            score_semitones = req.score_semitones.unwrap_or(0);
+            score_octaves = req.score_octaves.unwrap_or(0);
+            if !(-12..=12).contains(&score_semitones) {
+                return Err("scoreSemitones must be between -12 and 12".into());
+            }
+            if !(-2..=2).contains(&score_octaves) {
+                return Err("scoreOctaves must be between -2 and 2".into());
+            }
+            validate_score_text(&score_text)?;
+        }
         let def = self.defaults();
         let mut job = Job {
             id: new_job_id(),
@@ -1174,8 +1334,15 @@ impl Manager {
             max_duration: def.max_duration,
             max_music_tokens: def.max_music_tokens,
             use_plan: true,
+            use_abc: !score_text.is_empty(),
             model_path: model_path.to_string_lossy().into_owned(),
             created_at: now_rfc3339(),
+            checkpoint_interval_seconds: 30.0,
+            streaming: req.streaming.unwrap_or(true),
+            score: score_text.clone(),
+            score_semitones,
+            score_octaves,
+            experimental: !score_text.is_empty(),
             plan_action: PLAN_ACTION_RENDER.into(),
             plan: Some(PlanInfo {
                 plan_text: plan.plan_text.clone(),
@@ -1312,6 +1479,8 @@ impl Manager {
             rerender_of: id.to_string(),
             created_at: now_rfc3339(),
             plan: orig.plan.clone(),
+            streaming: req.streaming.unwrap_or(false),
+            checkpoint_interval_seconds: orig.checkpoint_interval_seconds.max(0.001),
             ..Default::default()
         };
         if let Some(v) = req.dit_shift {
@@ -1347,6 +1516,342 @@ impl Manager {
         Ok(snapshot)
     }
 
+    pub fn retake_job(&self, id: &str, req: RetakeRequest) -> Result<Job, String> {
+        let orig = {
+            let st = self.state.lock().unwrap();
+            st.jobs.get(id).cloned().ok_or("job not found")?
+        };
+        if orig.state == STATE_QUEUED || orig.state == STATE_RUNNING {
+            return Err("wait for the job to finish or cancel it before retaking".into());
+        }
+        let checkpoint = self.checkpoint_path(id);
+        if !file_exists(&checkpoint) {
+            return Err("job has no checkpoint to retake from".into());
+        }
+        let score_mode = !req.abc_prefix.trim().is_empty();
+        let mut abc_prefix = String::new();
+        let mut cut_seconds = 0.0f64;
+        let mut cut_frame = 0i32;
+        let retake_kind;
+        if score_mode {
+            if !self.experimental_score_edit {
+                return Err("score editing is experimental and disabled on this server".into());
+            }
+            let tokens_path = self.output_dir(id).join("001").join("stage1_tokens.json");
+            let raw = fs::read(&tokens_path)
+                .map_err(|_| "parent has no saved score to edit".to_string())?;
+            let parsed: serde_json::Value = serde_json::from_slice(&raw)
+                .map_err(|e| format!("parent tokens unreadable: {e}"))?;
+            let parent_abc = parsed.get("abc").and_then(|v| v.as_str()).unwrap_or("");
+            if parent_abc.is_empty() {
+                return Err("parent job was generated without an ABC score".into());
+            }
+            abc_prefix = req.abc_prefix.trim().trim_end().to_string();
+            if !parent_abc.starts_with(&abc_prefix) {
+                return Err("abcPrefix is not a prefix of the parent's stored score".into());
+            }
+            if !score_prefix_boundary(&abc_prefix) {
+                return Err("abcPrefix must end at a complete bar boundary".into());
+            }
+            retake_kind = "score";
+        } else {
+            let cut = req.cut_seconds.ok_or("cutSeconds is required")?;
+            if !cut.is_finite() || cut < 0.0 {
+                return Err("cutSeconds must be non-negative".into());
+            }
+            let committed = if orig.committed_seconds > 0.0 {
+                orig.committed_seconds
+            } else {
+                orig.duration_seconds
+            };
+            if committed > 0.0 && cut > committed + 1e-6 {
+                return Err("cutSeconds lies past the parent's committed audio".into());
+            }
+            let raw_frame = (cut * 25.0).floor() as i32;
+            cut_frame = raw_frame - (raw_frame % 2);
+            cut_seconds = cut_frame as f64 / 25.0;
+            retake_kind = "audio";
+        }
+        let seed = match req.seed {
+            Some(v) if v >= 0 => v,
+            Some(_) => return Err("seed must be non-negative".into()),
+            None => {
+                let mut s = orig.seed.wrapping_add(1);
+                if s == orig.seed {
+                    s = orig.seed.wrapping_add(7);
+                }
+                s
+            }
+        };
+        let mut job = Job {
+            id: new_job_id(),
+            state: STATE_QUEUED.into(),
+            stage: STAGE_QUEUED.into(),
+            stage_detail: if retake_kind == "score" {
+                "Queued (score retake)".into()
+            } else {
+                "Queued (retake)".into()
+            },
+            caption: orig.caption.clone(),
+            lyrics: orig.lyrics.clone(),
+            seed,
+            dit_seed: seed,
+            sampling: orig.sampling.clone(),
+            dit_steps: orig.dit_steps,
+            dit_sampler: orig.dit_sampler.clone(),
+            dit_shift: orig.dit_shift,
+            guidance: orig.guidance,
+            negative_caption: orig.negative_caption.clone(),
+            reference_audio: orig.reference_audio.clone(),
+            loudness_target: orig.loudness_target,
+            context: orig.context,
+            max_duration: orig.max_duration,
+            max_music_tokens: orig.max_music_tokens,
+            max_abc_tokens: orig.max_abc_tokens,
+            use_plan: orig.use_plan,
+            use_abc: orig.use_abc || retake_kind == "score",
+            music_temperature: orig.music_temperature,
+            precision: orig.precision.clone(),
+            attention: orig.attention.clone(),
+            kernel_flags: orig.kernel_flags.clone(),
+            offload_mode: orig.offload_mode.clone(),
+            model_path: orig.model_path.clone(),
+            created_at: now_rfc3339(),
+            plan: orig.plan.clone(),
+            streaming: true,
+            checkpoint_interval_seconds: orig.checkpoint_interval_seconds.max(0.001),
+            retake_of: id.to_string(),
+            cut_seconds,
+            cut_frame,
+            retake_kind: retake_kind.to_string(),
+            experimental: orig.experimental || retake_kind == "score",
+            ..Default::default()
+        };
+        if retake_kind == "score" {
+            job.score = abc_prefix.clone();
+        }
+        fs::create_dir_all(self.output_dir(&job.id)).map_err(|e| e.to_string())?;
+        if retake_kind == "score" {
+            let prefix_path = self.job_dir(&job.id).join("abc_prefix.txt");
+            fs::write(&prefix_path, abc_prefix.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        let snapshot = {
+            let mut st = self.state.lock().unwrap();
+            st.jobs.insert(job.id.clone(), job.clone());
+            st.queue.push_back(job.id.clone());
+            self.persist(&job);
+            job
+        };
+        self.signal();
+        Ok(snapshot)
+    }
+
+    // ---------- Checkpoints, clean and disk ----------
+
+    pub fn clean_checkpoint(&self, id: &str) -> Result<i64, String> {
+        let job = {
+            let st = self.state.lock().unwrap();
+            st.jobs.get(id).cloned().ok_or("job not found")?
+        };
+        if job.state == STATE_QUEUED || job.state == STATE_RUNNING {
+            return Err("cannot clean a queued or running job's checkpoint".into());
+        }
+        let path = self.checkpoint_path(id);
+        if !file_exists(&path) {
+            return Err("job has no checkpoint".into());
+        }
+        let freed = fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
+        fs::remove_file(&path).map_err(|e| e.to_string())?;
+        let mut updated = job;
+        updated.has_checkpoint = false;
+        updated.checkpoint_bytes = 0;
+        updated.dir_bytes = dir_size(&self.job_dir(id));
+        self.invalidate_disk_cache();
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(cur) = st.jobs.get_mut(id) {
+                *cur = updated.clone();
+            }
+            self.persist(&updated);
+        }
+        Ok(freed)
+    }
+
+    pub fn clean_all_checkpoints(&self) -> Result<(i32, i64), String> {
+        let ids: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            st.jobs
+                .iter()
+                .filter(|(_, j)| j.state != STATE_QUEUED && j.state != STATE_RUNNING)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let mut count = 0i32;
+        let mut freed = 0i64;
+        for id in ids {
+            let path = self.checkpoint_path(&id);
+            if !file_exists(&path) {
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(&path) {
+                freed += meta.len() as i64;
+            }
+            if fs::remove_file(&path).is_ok() {
+                count += 1;
+                let updated = {
+                    let st = self.state.lock().unwrap();
+                    st.jobs.get(&id).cloned()
+                };
+                if let Some(mut job) = updated {
+                    job.has_checkpoint = false;
+                    job.checkpoint_bytes = 0;
+                    job.dir_bytes = dir_size(&self.job_dir(&id));
+                    let mut st = self.state.lock().unwrap();
+                    if let Some(cur) = st.jobs.get_mut(&id) {
+                        *cur = job.clone();
+                    }
+                    self.persist(&job);
+                }
+            }
+        }
+        self.invalidate_disk_cache();
+        Ok((count, freed))
+    }
+
+    fn invalidate_disk_cache(&self) {
+        if let Ok(mut guard) = self.disk_cache.lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn disk_usage(&self) -> DiskUsage {
+        if let Ok(guard) = self.disk_cache.lock() {
+            if let Some((at, cached)) = guard.as_ref() {
+                if at.elapsed() < std::time::Duration::from_secs(2) {
+                    return cached.clone();
+                }
+            }
+        }
+        let usage = self.compute_disk_usage();
+        if let Ok(mut guard) = self.disk_cache.lock() {
+            *guard = Some((Instant::now(), usage.clone()));
+        }
+        usage
+    }
+
+    fn compute_disk_usage(&self) -> DiskUsage {
+        let total_bytes = fs2::total_space(&self.runs_dir).unwrap_or(0) as i64;
+        let free_bytes = fs2::available_space(&self.runs_dir).unwrap_or(0) as i64;
+        let mut categories = DiskCategories::default();
+        let mut largest_jobs: Vec<DiskJob> = Vec::new();
+        let jobs_root = self.runs_dir.join("jobs");
+        let mut runs_bytes = 0i64;
+        fn walk_dir(root: &Path, target: &mut DiskCategories, runs_total: &mut i64) {
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if ft.is_dir() {
+                        stack.push(path);
+                        continue;
+                    }
+                    let Ok(md) = entry.metadata() else { continue };
+                    let len = md.len() as i64;
+                    *runs_total += len;
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    match name {
+                        "checkpoint.npz" => target.checkpoints += len,
+                        "run.log" => target.logs += len,
+                        "stage1_tokens.json"
+                        | "plan.json"
+                        | "generation_manifest.json"
+                        | "meta.json"
+                        | "job.json"
+                        | "plan_input.json"
+                        | "score_input.json" => target.tokens_manifests += len,
+                        "presets.json" => target.presets_other += len,
+                        _ if ext == "wav"
+                            || ext == "mp3"
+                            || ext == "flac"
+                            || name == "stream.f32" =>
+                        {
+                            target.audio += len
+                        }
+                        _ => target.presets_other += len,
+                    }
+                }
+            }
+        }
+        if jobs_root.is_dir() {
+            walk_dir(&jobs_root, &mut categories, &mut runs_bytes);
+            if let Ok(entries) = fs::read_dir(&jobs_root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let id = entry.file_name().to_string_lossy().into_owned();
+                    let bytes = dir_size(&path);
+                    let cp = path.join("checkpoint.npz");
+                    let checkpoint_bytes = fs::metadata(&cp).map(|m| m.len() as i64).unwrap_or(0);
+                    let (state, has_audio) = {
+                        let st = self.state.lock().unwrap();
+                        st.jobs
+                            .get(&id)
+                            .map(|j| (j.state.clone(), j.has_audio))
+                            .unwrap_or_else(|| ("unknown".into(), false))
+                    };
+                    largest_jobs.push(DiskJob {
+                        id,
+                        bytes,
+                        checkpoint_bytes,
+                        state,
+                        has_audio,
+                    });
+                }
+            }
+        }
+        for extra in [
+            self.runs_dir.join("presets.json"),
+            self.runs_dir.join("single"),
+        ] {
+            if extra.is_file() {
+                let len = fs::metadata(&extra).map(|m| m.len() as i64).unwrap_or(0);
+                categories.presets_other += len;
+                runs_bytes += len;
+            } else if extra.is_dir() {
+                walk_dir(&extra, &mut categories, &mut runs_bytes);
+            }
+        }
+        largest_jobs.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+        largest_jobs.truncate(10);
+        let models = self
+            .model_dirs
+            .iter()
+            .map(|dir| DiskModel {
+                id: dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                bytes: dir_size(dir),
+            })
+            .collect();
+        DiskUsage {
+            path: self.runs_dir.to_string_lossy().into_owned(),
+            total_bytes,
+            free_bytes,
+            runs_bytes,
+            categories,
+            models,
+            largest_jobs,
+        }
+    }
+
     // ---------- GPU pause ----------
 
     pub fn pause_gpu(&self, cancel_active: bool) -> Result<String, String> {
@@ -1375,7 +1880,7 @@ impl Manager {
 
     // ---------- Queue control ----------
 
-    pub fn delete_job(&self, id: &str) -> Result<(), String> {
+    pub fn delete_job(&self, id: &str) -> Result<i64, String> {
         {
             let mut st = self.state.lock().unwrap();
             let Some(job) = st.jobs.get(id) else {
@@ -1386,7 +1891,10 @@ impl Manager {
             }
             st.jobs.remove(id);
         }
-        fs::remove_dir_all(self.job_dir(id)).map_err(|e| e.to_string())
+        let freed = dir_size(&self.job_dir(id));
+        fs::remove_dir_all(self.job_dir(id)).map_err(|e| e.to_string())?;
+        self.invalidate_disk_cache();
+        Ok(freed)
     }
 
     pub fn cancel_job(&self, id: &str) -> Result<(), String> {
@@ -1699,7 +2207,11 @@ impl Manager {
                 "--dit-sampler".into(),
                 job.dit_sampler.clone(),
                 "--use-plan".into(),
-                "--no-use-abc".into(),
+                if job.score.is_empty() {
+                    "--no-use-abc".into()
+                } else {
+                    "--use-abc".into()
+                },
             ]);
         } else {
             args.extend([
@@ -1726,6 +2238,45 @@ impl Manager {
             args.push(job.max_abc_tokens.to_string());
         }
         if !plan_only {
+            args.push("--checkpoint-interval".into());
+            args.push(fmt_float(job.checkpoint_interval_seconds));
+            if job.streaming {
+                args.push("--stream".into());
+            }
+            if !job.retake_of.is_empty() {
+                args.push("--retake-from".into());
+                args.push(self.job_dir(&job.retake_of).to_string_lossy().into_owned());
+                if job.retake_kind == "score" {
+                    args.push("--abc-prefix-file".into());
+                    args.push(
+                        self.job_dir(&job.id)
+                            .join("abc_prefix.txt")
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                } else {
+                    args.push("--cut-seconds".into());
+                    args.push(fmt_float(job.cut_seconds));
+                }
+            }
+            if !job.score.is_empty() && job.retake_kind != "score" {
+                let score_file = self.job_dir(&job.id).join("score_input.json");
+                let payload = json!({
+                    "score": job.score,
+                    "semitones": job.score_semitones,
+                    "octaves": job.score_octaves,
+                });
+                if let Err(err) = fs::write(
+                    &score_file,
+                    serde_json::to_vec_pretty(&payload).unwrap_or_default(),
+                ) {
+                    drop(log_file);
+                    self.finish_with_error(&job.id, &format!("cannot write score input: {err}"));
+                    return;
+                }
+                args.push("--score-input".into());
+                args.push(score_file.to_string_lossy().into_owned());
+            }
             if let Some(v) = job.dit_shift {
                 args.push("--dit-shift".into());
                 args.push(fmt_float(v));
@@ -1825,18 +2376,27 @@ impl Manager {
             cancel
         };
         if cancel_requested {
-            let mut st = self.state.lock().unwrap();
-            if let Some(job) = st.jobs.get_mut(&job.id) {
-                job.state = STATE_CANCELLED.into();
-                job.stage = STAGE_DONE.into();
-                job.stage_index = 4;
-                job.stage_detail = "Cancelled".into();
-                job.error = "cancelled by user".into();
-                job.finished_at = now_rfc3339();
-                let j = job.clone();
-                self.persist(&j);
+            let snapshot = {
+                let st = self.state.lock().unwrap();
+                st.jobs.get(&job.id).cloned()
+            };
+            if let Some(mut snapshot) = snapshot {
+                snapshot.state = STATE_CANCELLED.into();
+                snapshot.stage = STAGE_DONE.into();
+                snapshot.stage_index = 4;
+                snapshot.stage_detail = "Cancelled".into();
+                snapshot.error = "cancelled by user".into();
+                snapshot.finished_at = now_rfc3339();
+                self.sync_partial_stream_stats(&mut snapshot);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if let Some(cur) = st.jobs.get_mut(&job.id) {
+                        *cur = snapshot.clone();
+                    }
+                    self.persist(&snapshot);
+                }
+                self.invalidate_disk_cache();
             }
-            drop(st);
             self.signal();
             return;
         }
@@ -1877,7 +2437,47 @@ impl Manager {
             return;
         };
         let mut changed = false;
-        if trimmed.contains("Worker cuda") && trimmed.contains("CUDA Graph") {
+        if let Some(entry) = parse_stream_line(trimmed) {
+            if let Some(samples) = entry.get("committed_samples").and_then(|v| v.as_i64()) {
+                let seconds = samples as f64 / 48_000.0;
+                if seconds > cur.committed_seconds {
+                    cur.committed_seconds = seconds;
+                }
+            }
+            cur.streaming = true;
+            cur.windows_rendered += 1;
+            cur.stream_buffer_seconds = cur.committed_seconds;
+            let dit = entry
+                .get("dit_seconds")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let dec = entry
+                .get("decoder_seconds")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            cur.dit_seconds += dit + dec;
+            if cur.first_audio_seconds == 0.0 && cur.committed_seconds > 0.0 {
+                if let Ok(t) = DateTime::parse_from_rfc3339(&cur.started_at) {
+                    cur.first_audio_seconds =
+                        (Utc::now() - t.with_timezone(&Utc)).num_milliseconds() as f64 / 1000.0;
+                }
+            }
+            let ws = entry
+                .get("window_start")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let we = entry
+                .get("window_end")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            cur.stage = STAGE_RENDERING.into();
+            cur.stage_index = 3;
+            cur.stage_detail = format!(
+                "Streaming audio: {:.1}s committed · window {}–{} (DiT {:.1}s + decode {:.1}s)",
+                cur.committed_seconds, ws, we, dit, dec
+            );
+            changed = true;
+        } else if trimmed.contains("Worker cuda") && trimmed.contains("CUDA Graph") {
             cur.stage = STAGE_LOADING.into();
             cur.stage_index = 1;
             cur.stage_detail = "Language model CUDA graph captured".into();
@@ -1937,18 +2537,28 @@ impl Manager {
     }
 
     fn finish_with_error(&self, job_id: &str, msg: &str) {
-        let mut st = self.state.lock().unwrap();
-        let Some(cur) = st.jobs.get_mut(job_id) else {
-            return;
+        let mut snapshot = {
+            let st = self.state.lock().unwrap();
+            let Some(cur) = st.jobs.get(job_id) else {
+                return;
+            };
+            cur.clone()
         };
-        cur.state = STATE_ERROR.into();
-        cur.stage = STAGE_DONE.into();
-        cur.stage_index = 4;
-        cur.stage_detail = "Failed".into();
-        cur.error = msg.to_string();
-        cur.finished_at = now_rfc3339();
-        let j = cur.clone();
-        self.persist(&j);
+        snapshot.state = STATE_ERROR.into();
+        snapshot.stage = STAGE_DONE.into();
+        snapshot.stage_index = 4;
+        snapshot.stage_detail = "Failed".into();
+        snapshot.error = msg.to_string();
+        snapshot.finished_at = now_rfc3339();
+        self.sync_partial_stream_stats(&mut snapshot);
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(cur) = st.jobs.get_mut(job_id) {
+                *cur = snapshot.clone();
+            }
+            self.persist(&snapshot);
+        }
+        self.invalidate_disk_cache();
     }
 
     fn finish_complete(&self, job_id: &str) {
@@ -1974,6 +2584,15 @@ impl Manager {
         cur.lm_seconds = mf.lm_seconds;
         cur.dit_seconds = mf.dit_seconds;
         cur.total_seconds = mf.total_seconds;
+        if mf.streaming {
+            cur.streaming = true;
+            if mf.windows > 0 {
+                cur.windows_rendered = mf.windows;
+            }
+            if let Some(v) = mf.first_audio_seconds {
+                cur.first_audio_seconds = v;
+            }
+        }
         if let Some(ex) = &mf.executed {
             let warnings = ex.warnings.clone().unwrap_or_default();
             cur.executed = Some(ExecutedParams {
@@ -2011,12 +2630,14 @@ impl Manager {
                 cached_tokens: ex.cached_tokens,
                 gdn_backend: ex.gdn_backend.clone(),
                 conv_backend: ex.conv_backend.clone(),
-                nfe: ex.nfe,
+                nfe: ex.nfe.unwrap_or(0),
                 ..Default::default()
             });
             cur.music_tokens = ex.tokens;
             cur.max_abc_tokens = ex.max_abc_tokens;
             cur.duration_seconds = ex.actual_duration_s;
+            cur.committed_seconds = ex.actual_duration_s;
+            cur.stream_buffer_seconds = cur.committed_seconds;
             cur.lufs = ex.lufs;
             cur.wav_gain = ex.gain;
             // The displayed caption/parameters now come from the immutable executed record.
@@ -2065,6 +2686,13 @@ impl Manager {
         cur.has_audio = cur_clone.has_audio;
         cur.has_tokens = cur_clone.has_tokens;
         cur.has_plan = cur_clone.has_plan;
+        cur.has_checkpoint = cur_clone.has_checkpoint;
+        cur.checkpoint_bytes = cur_clone.checkpoint_bytes;
+        cur.dir_bytes = cur_clone.dir_bytes;
+        if cur.committed_seconds == 0.0 {
+            cur.committed_seconds = cur.duration_seconds;
+            cur.stream_buffer_seconds = cur.committed_seconds;
+        }
         if !cur.has_audio {
             cur.state = STATE_ERROR.into();
             cur.stage_detail = "Failed".into();
@@ -2077,6 +2705,8 @@ impl Manager {
         }
         let j = cur.clone();
         self.persist(&j);
+        drop(st);
+        self.invalidate_disk_cache();
     }
 
     fn finish_plan(&self, job_id: &str) {
@@ -2176,6 +2806,11 @@ fn last_meaningful_line(lines: &[String]) -> String {
     String::new()
 }
 
+fn parse_stream_line(trimmed: &str) -> Option<serde_json::Value> {
+    let pos = trimmed.find("[ACE-Stream]")?;
+    serde_json::from_str::<serde_json::Value>(trimmed[pos + "[ACE-Stream]".len()..].trim()).ok()
+}
+
 fn re_lm_complete() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| Regex::new(r"Stage 1 LM complete: \d+ songs in ([0-9.]+)s").unwrap())
@@ -2197,5 +2832,434 @@ pub fn fmt_float(v: f64) -> String {
         format!("{}", v as i64)
     } else {
         format!("{v}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_runs(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("kb-mgr-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_manager(runs: &Path, experimental: bool) -> Manager {
+        Manager::new(
+            runs.to_path_buf(),
+            vec![runs.join("models")],
+            PathBuf::from("/usr/bin/false"),
+            "cuda:0".into(),
+            runs.to_path_buf(),
+            experimental,
+        )
+    }
+
+    fn done_job(id: &str, runs: &Path) -> Job {
+        let mut job = Job {
+            id: id.to_string(),
+            state: STATE_COMPLETE.into(),
+            stage: STAGE_DONE.into(),
+            stage_detail: "Ready".into(),
+            caption: "test song".into(),
+            lyrics: "[Verse 1]
+la la"
+                .into(),
+            seed: 42,
+            dit_seed: 43,
+            dit_steps: 15,
+            dit_sampler: "ab3".into(),
+            context: 10240,
+            max_duration: 120.0,
+            max_music_tokens: 3000,
+            max_abc_tokens: 8192,
+            use_plan: true,
+            use_abc: false,
+            checkpoint_interval_seconds: 30.0,
+            duration_seconds: 10.0,
+            committed_seconds: 10.0,
+            streaming: true,
+            created_at: now_rfc3339(),
+            ..Default::default()
+        };
+        let _ = runs;
+        let out = runs.join("jobs").join(id).join("output").join("001");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("song.wav"), b"wavbytes").unwrap();
+        fs::write(
+            runs.join("jobs").join(id).join("checkpoint.npz"),
+            vec![7u8; 128],
+        )
+        .unwrap();
+        job.has_audio = true;
+        job.has_checkpoint = true;
+        job.checkpoint_bytes = 128;
+        job
+    }
+
+    #[test]
+    fn job_json_uses_camel_case_streaming_fields() {
+        let job = Job {
+            streaming: true,
+            committed_seconds: 1.5,
+            windows_rendered: 2,
+            first_audio_seconds: 3.25,
+            stream_buffer_seconds: 1.5,
+            has_checkpoint: true,
+            checkpoint_bytes: 4096,
+            dir_bytes: 8192,
+            retake_of: "parent".into(),
+            cut_seconds: 1.2,
+            cut_frame: 30,
+            retake_kind: "audio".into(),
+            checkpoint_interval_seconds: 0.5,
+            experimental: true,
+            score: "K:C\nCDEF|".into(),
+            score_semitones: 2,
+            score_octaves: -1,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&job).expect("serialize job");
+        for key in [
+            "streaming",
+            "committedSeconds",
+            "windowsRendered",
+            "firstAudioSeconds",
+            "streamBufferSeconds",
+            "hasCheckpoint",
+            "checkpointBytes",
+            "dirBytes",
+            "retakeOf",
+            "cutSeconds",
+            "cutFrame",
+            "retakeKind",
+            "checkpointIntervalSeconds",
+            "experimental",
+            "score",
+            "scoreSemitones",
+            "scoreOctaves",
+        ] {
+            assert!(value.get(key).is_some(), "missing field {key}");
+        }
+        let legacy: Job = serde_json::from_str("{\"caption\":\"old\"}").expect("legacy defaults");
+        assert!(!legacy.streaming);
+        assert_eq!(legacy.committed_seconds, 0.0);
+        assert_eq!(legacy.checkpoint_interval_seconds, 0.0);
+    }
+
+    #[test]
+    fn checkpoint_interval_defaults_to_30s_and_accepts_subsecond() {
+        assert_eq!(validate_checkpoint_interval(None), Ok(30.0));
+        assert_eq!(validate_checkpoint_interval(Some(5.0)), Ok(5.0));
+        assert_eq!(validate_checkpoint_interval(Some(0.25)), Ok(0.25));
+        assert!(validate_checkpoint_interval(Some(0.0)).is_err());
+        assert!(validate_checkpoint_interval(Some(-1.0)).is_err());
+        assert!(validate_checkpoint_interval(Some(5000.0)).is_err());
+        assert!(validate_checkpoint_interval(Some(f64::NAN)).is_err());
+    }
+
+    #[test]
+    fn score_validation_requires_header_and_bars() {
+        assert!(validate_score_text("X:1\nT:t\nK:C\nCDEF GABC |").is_ok());
+        assert!(validate_score_text("X:1\nK:C\n").is_err());
+        assert!(validate_score_text("CDEF|").is_err());
+        assert!(score_prefix_boundary("K:C\nCDEF GABC |"));
+        assert!(score_prefix_boundary("K:C"));
+        assert!(!score_prefix_boundary("K:C\nCDEF G"));
+    }
+
+    #[test]
+    fn stream_log_lines_update_monotonically() {
+        let runs = temp_runs("streamlog");
+        let mgr = test_manager(&runs, false);
+        let mut job = done_job("job-stream", &runs);
+        job.committed_seconds = 0.0;
+        job.windows_rendered = 0;
+        job.dit_seconds = 0.0;
+        job.streaming = false;
+        fs::create_dir_all(mgr.job_dir("job-stream")).unwrap();
+        {
+            let mut st = mgr.state.lock().unwrap();
+            st.jobs.insert("job-stream".into(), job);
+        }
+        mgr.handle_log_line(
+            "job-stream",
+            "[ACE-Stream] {\"window_start\":0,\"window_end\":512,\"locked\":0,\"redo\":0,\"final\":false,\"committed_samples\":24576,\"dit_seconds\":2.5,\"decoder_seconds\":0.5}",
+        );
+        {
+            let st = mgr.state.lock().unwrap();
+            let j = st.jobs.get("job-stream").unwrap();
+            assert!(j.streaming);
+            assert_eq!(j.windows_rendered, 1);
+            assert!((j.committed_seconds - 0.512).abs() < 1e-9);
+            assert!((j.first_audio_seconds - 0.0).abs() < 1e-9);
+            assert!((j.dit_seconds - 3.0).abs() < 1e-9);
+            assert!(j.stage_detail.contains("Streaming audio"));
+        }
+        mgr.handle_log_line(
+            "job-stream",
+            "[ACE-Stream] {\"window_start\":0,\"window_end\":256,\"committed_samples\":8192,\"dit_seconds\":1.0,\"decoder_seconds\":0.2}",
+        );
+        {
+            let st = mgr.state.lock().unwrap();
+            let j = st.jobs.get("job-stream").unwrap();
+            assert!((j.committed_seconds - 0.512).abs() < 1e-9);
+            assert_eq!(j.windows_rendered, 2);
+            assert!((j.dit_seconds - 4.2).abs() < 1e-9);
+        }
+        let _ = fs::remove_dir_all(&runs);
+    }
+
+    #[test]
+    fn retake_audio_creates_child_and_score_is_gated() {
+        let runs = temp_runs("retake");
+        let mgr = test_manager(&runs, false);
+        let parent = done_job("parent-1", &runs);
+        {
+            let mut st = mgr.state.lock().unwrap();
+            st.jobs.insert("parent-1".into(), parent);
+        }
+        let child = mgr
+            .retake_job(
+                "parent-1",
+                RetakeRequest {
+                    cut_seconds: Some(1.0),
+                    seed: Some(77),
+                    abc_prefix: String::new(),
+                },
+            )
+            .expect("audio retake");
+        assert_eq!(child.retake_of, "parent-1");
+        assert_eq!(child.retake_kind, "audio");
+        assert_eq!(child.cut_frame, 24);
+        assert!((child.cut_seconds - 0.96).abs() < 1e-9);
+        assert!(child.streaming);
+        assert_eq!(child.seed, 77);
+        assert_eq!(child.checkpoint_interval_seconds, 30.0);
+        assert!(mgr.job_dir("parent-1").join("checkpoint.npz").is_file());
+        let score_err = mgr
+            .retake_job(
+                "parent-1",
+                RetakeRequest {
+                    cut_seconds: None,
+                    seed: None,
+                    abc_prefix: "K:C".into(),
+                },
+            )
+            .expect_err("score edit gated");
+        assert!(score_err.contains("experimental"));
+        let past = mgr
+            .retake_job(
+                "parent-1",
+                RetakeRequest {
+                    cut_seconds: Some(99.0),
+                    seed: None,
+                    abc_prefix: String::new(),
+                },
+            )
+            .expect_err("cut past committed");
+        assert!(past.contains("committed"));
+        let _ = fs::remove_dir_all(&runs);
+    }
+
+    #[test]
+    fn retake_score_requires_prefix_boundary_and_parent_score() {
+        let runs = temp_runs("score");
+        let mgr = test_manager(&runs, true);
+        let mut parent = done_job("parent-2", &runs);
+        parent.use_abc = true;
+        fs::write(
+            runs.join("jobs")
+                .join("parent-2")
+                .join("output")
+                .join("001")
+                .join("stage1_tokens.json"),
+            br#"{"abc":"X:1\nK:C\nCDEF GABC |"}"#,
+        )
+        .unwrap();
+        {
+            let mut st = mgr.state.lock().unwrap();
+            st.jobs.insert("parent-2".into(), parent);
+        }
+        let err = mgr
+            .retake_job(
+                "parent-2",
+                RetakeRequest {
+                    cut_seconds: None,
+                    seed: None,
+                    abc_prefix: "X:1\nK:C\nCDEF G".into(),
+                },
+            )
+            .expect_err("not a bar boundary");
+        assert!(err.contains("bar boundary"));
+        let child = mgr
+            .retake_job(
+                "parent-2",
+                RetakeRequest {
+                    cut_seconds: None,
+                    seed: None,
+                    abc_prefix: "X:1\nK:C\nCDEF GABC |".into(),
+                },
+            )
+            .expect("score retake");
+        assert_eq!(child.retake_kind, "score");
+        assert!(child.experimental);
+        assert!(mgr.job_dir(&child.id).join("abc_prefix.txt").is_file());
+        let _ = fs::remove_dir_all(&runs);
+    }
+
+    #[test]
+    fn clean_checkpoint_delete_and_disk_usage() {
+        let runs = temp_runs("disk");
+        let mgr = test_manager(&runs, false);
+        let a = done_job("job-a", &runs);
+        let b = done_job("job-b", &runs);
+        {
+            let mut st = mgr.state.lock().unwrap();
+            st.jobs.insert("job-a".into(), a);
+            st.jobs.insert("job-b".into(), b);
+        }
+        let freed = mgr.clean_checkpoint("job-a").expect("clean checkpoint");
+        assert_eq!(freed, 128);
+        assert!(!mgr.job_dir("job-a").join("checkpoint.npz").exists());
+        assert!(mgr.job_dir("job-a").join("output").is_dir());
+        {
+            let st = mgr.state.lock().unwrap();
+            let j = st.jobs.get("job-a").unwrap();
+            assert!(!j.has_checkpoint);
+            assert_eq!(j.checkpoint_bytes, 0);
+        }
+        let _ = mgr.disk_usage();
+        let (count, freed_all) = mgr.clean_all_checkpoints().expect("clean all");
+        assert_eq!(count, 1);
+        assert_eq!(freed_all, 128);
+        let usage = mgr.disk_usage();
+        assert!(usage.runs_bytes > 0);
+        assert_eq!(usage.categories.checkpoints, 0);
+        assert_eq!(usage.largest_jobs.len(), 2);
+        let deleted = mgr.delete_job("job-b").expect("delete job");
+        assert!(deleted > 0);
+        assert!(!mgr.job_dir("job-b").exists());
+        let after = mgr.disk_usage();
+        assert_eq!(after.largest_jobs.len(), 1);
+        let _ = fs::remove_dir_all(&runs);
+    }
+
+    #[test]
+    fn streaming_manifest_with_null_nfe_populates_job_metadata() {
+        let runs = temp_runs("manifest");
+        let mgr = test_manager(&runs, false);
+        let id = "job-manifest";
+        let out_dir = runs.join("jobs").join(id).join("output");
+        let song_dir = out_dir.join("001");
+        fs::create_dir_all(&song_dir).unwrap();
+        fs::write(song_dir.join("song.wav"), b"wavbytes").unwrap();
+        fs::write(
+            runs.join("jobs").join(id).join("checkpoint.npz"),
+            vec![1u8; 64],
+        )
+        .unwrap();
+        let manifest = r#"{
+            "lm_seconds": 35.4,
+            "dit_seconds": 25.5,
+            "total_seconds": 162.1,
+            "streaming": true,
+            "windows": 2,
+            "first_audio_seconds": 145.0,
+            "executed": {
+                "model_path": "/m",
+                "lm_seed": 321,
+                "dit_seed": 321,
+                "sampler": "ab3",
+                "steps": 15,
+                "max_duration_s": 50.0,
+                "actual_duration_s": 49.96,
+                "plan_source": "cot",
+                "tokens": 1249,
+                "timings_ms": {},
+                "gain": 1.0,
+                "lufs": null,
+                "loudness_target_lufs": null,
+                "gpu_mem_peak_mb": 9889,
+                "warnings": [],
+                "caption": "c",
+                "planned_caption": "c",
+                "bpm": null,
+                "keyscale": "",
+                "timesignature": "",
+                "vocal_language": "",
+                "planned_duration_s": 50.0,
+                "guidance": 1.0,
+                "shift": null,
+                "context": 10240,
+                "max_music_tokens": 8500,
+                "use_plan": true,
+                "use_abc": false,
+                "max_abc_tokens": 8192,
+                "sampling": {},
+                "runtime": {},
+                "cached_tokens": false,
+                "gdn_backend": "",
+                "conv_backend": "",
+                "nfe": null
+            },
+            "items": []
+        }"#;
+        fs::write(out_dir.join("generation_manifest.json"), manifest).unwrap();
+        let job = Job {
+            id: id.to_string(),
+            state: STATE_RUNNING.into(),
+            caption: "c".into(),
+            created_at: now_rfc3339(),
+            ..Default::default()
+        };
+        {
+            let mut st = mgr.state.lock().unwrap();
+            st.jobs.insert(id.into(), job);
+        }
+        mgr.finish_complete(id);
+        let st = mgr.state.lock().unwrap();
+        let j = st.jobs.get(id).unwrap();
+        assert_eq!(j.state, STATE_COMPLETE);
+        assert!((j.duration_seconds - 49.96).abs() < 1e-9);
+        assert!((j.committed_seconds - 49.96).abs() < 1e-9);
+        assert_eq!(j.windows_rendered, 2);
+        assert!((j.first_audio_seconds - 145.0).abs() < 1e-9);
+        assert_eq!(j.music_tokens, 1249);
+        assert!(j.executed.is_some());
+        assert_eq!(j.executed.as_ref().unwrap().nfe, 0);
+        assert_eq!(j.executed.as_ref().unwrap().gpu_mem_peak_mb, 9889);
+        assert!(j.has_audio && j.has_checkpoint);
+        assert_eq!(j.checkpoint_bytes, 64);
+        assert!(j.dir_bytes > 0);
+        let _ = fs::remove_dir_all(&runs);
+    }
+
+    #[test]
+    fn active_jobs_reject_clean_and_delete() {
+        let runs = temp_runs("active");
+        let mgr = test_manager(&runs, false);
+        let mut active = done_job("job-run", &runs);
+        active.state = STATE_RUNNING.into();
+        let mut queued = done_job("job-queued", &runs);
+        queued.state = STATE_QUEUED.into();
+        {
+            let mut st = mgr.state.lock().unwrap();
+            st.jobs.insert("job-run".into(), active);
+            st.jobs.insert("job-queued".into(), queued);
+        }
+        assert!(mgr.clean_checkpoint("job-run").is_err());
+        assert!(mgr.delete_job("job-run").is_err());
+        let (count, freed) = mgr.clean_all_checkpoints().expect("bulk skips active");
+        assert_eq!(count, 0);
+        assert_eq!(freed, 0);
+        assert!(mgr.job_dir("job-run").join("checkpoint.npz").is_file());
+        assert!(mgr.job_dir("job-queued").join("checkpoint.npz").is_file());
+        let _ = fs::remove_dir_all(&runs);
     }
 }

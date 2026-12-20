@@ -1,14 +1,17 @@
 use egui::{pos2, Color32, Rect, RichText, Stroke, Ui};
 
 use super::jobs::{ellipsis, plan_diff_rows};
-use super::{fmt_clock, state_color, state_label, COL_ACCENT, COL_GREEN, COL_RED, THEME};
-use crate::api::{ClipMarkers, Job, JobDetail, RerenderRequest, Waveform};
+use super::{fmt_bytes, fmt_clock, state_color, state_label, COL_ACCENT, COL_GREEN, COL_RED, THEME};
+use crate::api::{ClipMarkers, Job, JobDetail, RerenderRequest, RetakeRequest, Waveform};
 use crate::audio::AudioPlayer;
 
 pub enum DetailAction {
     Rerender(RerenderRequest),
+    Retake(RetakeRequest),
     Cancel,
     Delete,
+    CleanCheckpoint,
+    SelectJob(String),
     LoadIntoForm(Job),
 }
 
@@ -33,6 +36,11 @@ pub struct DetailView {
     pub rerender_loudness: f64,
     pub values_loaded_for: String,
     pub confirm_delete: bool,
+    pub confirm_clean: bool,
+    pub cut_marker: Option<f64>,
+    pub retake_seed_enabled: bool,
+    pub retake_seed: i64,
+    pub abc_prefix: String,
 }
 
 impl DetailView {
@@ -51,6 +59,11 @@ impl DetailView {
             rerender_loudness: -16.0,
             values_loaded_for: String::new(),
             confirm_delete: false,
+            confirm_clean: false,
+            cut_marker: None,
+            retake_seed_enabled: false,
+            retake_seed: 42,
+            abc_prefix: String::new(),
         }
     }
 
@@ -77,6 +90,11 @@ impl DetailView {
         self.loop_b = None;
         self.ab_setting = AbSlot::None;
         self.confirm_delete = false;
+        self.confirm_clean = false;
+        self.cut_marker = None;
+        self.retake_seed_enabled = false;
+        self.retake_seed = job.seed.wrapping_add(1);
+        self.abc_prefix.clear();
     }
 
     pub fn show(
@@ -87,31 +105,59 @@ impl DetailView {
         markers: Option<&ClipMarkers>,
         audio: &mut AudioPlayer,
         base: &str,
+        children: &[Job],
+        experimental_score_edit: bool,
     ) -> Option<DetailAction> {
         let job = &detail.job;
         let mut action = None;
+        let has_audio = job.has_audio || job.committed_seconds > 0.0;
 
         ui.horizontal_wrapped(|ui| {
             let color = state_color(&job.state);
             THEME.pill(ui, state_label(&job.state), color);
             ui.label(RichText::new(ellipsis(&job.caption, 70)).strong().size(14.0));
+            if job.streaming {
+                THEME.pill(ui, "streaming", COL_ACCENT);
+            }
+            if job.experimental {
+                THEME.pill(ui, "experimental", THEME.status_warn);
+            }
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(THEME.mono(job.id.clone()));
             if !job.rerender_of.is_empty() {
                 ui.label(THEME.muted(format!("rerender of {}", job.rerender_of)));
             }
+            if !job.retake_of.is_empty() {
+                ui.label(THEME.muted(format!(
+                    "retake ({} ) of {} at {:.2}s · frame {}",
+                    if job.retake_kind.is_empty() { "audio" } else { &job.retake_kind },
+                    job.retake_of,
+                    job.cut_seconds,
+                    job.cut_frame
+                )));
+            }
+            if !children.is_empty() {
+                ui.label(THEME.muted("retakes:"));
+                for child in children {
+                    let label = format!("{} {}", &child.id[child.id.len().saturating_sub(9)..], child.state);
+                    if ui.small_button(label).clicked() {
+                        action = Some(DetailAction::SelectJob(child.id.clone()));
+                    }
+                }
+            }
             if let Some(e) = &job.executed {
                 if e.cached_tokens {
                     THEME.pill(ui, "cached LM tokens", COL_ACCENT);
                 }
             }
-            if job.has_audio {
+            if has_audio {
                 if ui
                     .button(if audio.is_playing(&job.id) { "Pause" } else { "Play" })
                     .clicked()
                 {
                     audio.toggle(&job.id, base);
+                    audio.set_stream_info(&job.id, job.committed_seconds, job.state == "complete");
                 }
             }
             if ui.button("Load into form").on_hover_text("Clone the requested parameters into the generate form").clicked() {
@@ -124,7 +170,11 @@ impl DetailView {
             } else {
                 if self.confirm_delete {
                     if ui
-                        .add(egui::Button::new(RichText::new("Confirm delete").color(THEME.status_error)))
+                        .add(egui::Button::new(RichText::new(format!(
+                            "Confirm delete (free {})",
+                            fmt_bytes(job.dir_bytes)
+                        ))
+                        .color(THEME.status_error)))
                         .on_hover_text("Delete the song and all of its files from disk")
                         .clicked()
                     {
@@ -137,7 +187,34 @@ impl DetailView {
                 } else if ui.button("Delete").clicked() {
                     self.confirm_delete = true;
                 }
+                if job.has_checkpoint {
+                    if self.confirm_clean {
+                        if ui
+                            .add(egui::Button::new(RichText::new(format!(
+                                "Confirm clean (free {})",
+                                fmt_bytes(job.checkpoint_bytes)
+                            ))
+                            .color(THEME.status_error)))
+                            .on_hover_text("Remove checkpoint.npz; audio and exports stay, retake becomes unavailable")
+                            .clicked()
+                        {
+                            action = Some(DetailAction::CleanCheckpoint);
+                            self.confirm_clean = false;
+                        }
+                        if ui.small_button("Keep").clicked() {
+                            self.confirm_clean = false;
+                        }
+                    } else if ui.button("Clean checkpoint").clicked() {
+                        self.confirm_clean = true;
+                    }
+                }
             }
+            let checkpoint_label = if job.has_checkpoint {
+                format!("checkpoint {} · folder {}", fmt_bytes(job.checkpoint_bytes), fmt_bytes(job.dir_bytes))
+            } else {
+                format!("no checkpoint · folder {}", fmt_bytes(job.dir_bytes))
+            };
+            ui.label(THEME.muted(checkpoint_label));
             if job.has_audio {
                 let range = match (self.loop_a, self.loop_b) {
                     (Some(a), Some(b)) if b > a => Some(format!("?range={a:.3}-{b:.3}")),
@@ -178,6 +255,23 @@ impl DetailView {
                 ),
             );
         }
+        if job.streaming || job.state == "running" {
+            let avg_window = if job.windows_rendered > 0 {
+                job.dit_seconds / job.windows_rendered as f64
+            } else {
+                0.0
+            };
+            let buffer_lead = (job.committed_seconds - audio.position(&job.id)).max(0.0);
+            let first = if job.first_audio_seconds > 0.0 {
+                format!("{:.1}s to first audio", job.first_audio_seconds)
+            } else {
+                "first audio pending".to_string()
+            };
+            ui.label(THEME.mono(format!(
+                "committed {:.1}s · {} windows · avg {:.2}s/window · buffered lead {:.1}s · {}",
+                job.committed_seconds, job.windows_rendered, avg_window, buffer_lead, first
+            )));
+        }
         if !job.error.is_empty() {
             ui.label(RichText::new(&job.error).small().color(COL_RED));
         }
@@ -189,6 +283,9 @@ impl DetailView {
         // Waveform sits directly under the Songs table, before the metadata.
         THEME.header(ui, "Waveform");
         self.waveform_section(ui, job, waveform, markers, audio, base);
+        if job.state != "running" && job.state != "queued" {
+            self.retake_controls(ui, job, audio, experimental_score_edit, &mut action);
+        }
 
         ui.add_space(6.0);
         egui::CollapsingHeader::new("Provenance")
@@ -393,18 +490,23 @@ impl DetailView {
         audio: &mut AudioPlayer,
         base: &str,
     ) {
+        let has_audio = job.has_audio || job.committed_seconds > 0.0;
         let duration = waveform
             .map(|w| w.duration_seconds)
             .filter(|d| *d > 0.0)
-            .unwrap_or(job.duration_seconds);
+            .unwrap_or(if job.state == "running" {
+                job.committed_seconds
+            } else {
+                job.duration_seconds
+            });
         if let Some(wf) = waveform {
-            self.draw_waveform(ui, wf, markers, audio, &job.id, duration, base);
-        } else if job.has_audio {
+            self.draw_waveform(ui, wf, markers, audio, &job.id, duration, base, job.state == "complete");
+        } else if has_audio {
             ui.label(THEME.muted("Loading waveform…"));
         } else {
             ui.label(THEME.muted("No audio yet."));
         }
-        if job.has_audio {
+        if has_audio {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("-10s").clicked() {
                     audio.seek_by(&job.id, -10.0, duration);
@@ -412,6 +514,7 @@ impl DetailView {
                 let playing = audio.is_playing(&job.id);
                 if ui.button(if playing { "Pause" } else { "Play" }).clicked() {
                     audio.toggle(&job.id, base);
+                    audio.set_stream_info(&job.id, job.committed_seconds, job.state == "complete");
                 }
                 if ui.button("+10s").clicked() {
                     audio.seek_by(&job.id, 10.0, duration);
@@ -425,6 +528,15 @@ impl DetailView {
                     fmt_clock(audio.position(&job.id)),
                     fmt_clock(duration)
                 )));
+                if job.state == "running" {
+                    let pos = audio.position(&job.id);
+                    let label = if playing && pos >= (duration - 0.15).max(0.0) {
+                        format!("buffering… ({:.1}s committed)", job.committed_seconds)
+                    } else {
+                        format!("live stream · {:.1}s committed", job.committed_seconds)
+                    };
+                    ui.label(RichText::new(label).small().color(THEME.status_warn));
+                }
             });
             ui.horizontal_wrapped(|ui| {
                 let pos = audio.position(&job.id);
@@ -440,6 +552,10 @@ impl DetailView {
                     self.loop_a = None;
                     self.loop_b = None;
                     self.ab_setting = AbSlot::None;
+                }
+                if ui.small_button("Retake cut here").on_hover_text("Use the playhead as the retake cut").clicked() {
+                    let max_cut = if job.committed_seconds > 0.0 { job.committed_seconds } else { duration };
+                    self.cut_marker = Some(pos.clamp(0.0, max_cut));
                 }
                 ui.label(THEME.mono(format!(
                     "A {} · B {} · playhead {}",
@@ -467,6 +583,7 @@ impl DetailView {
         job_id: &str,
         duration: f64,
         base: &str,
+        is_complete: bool,
     ) {
         let width = ui.available_width().max(120.0);
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 70.0), egui::Sense::click());
@@ -515,6 +632,12 @@ impl DetailView {
             }
         }
 
+        if let Some(cut) = self.cut_marker {
+            if cut > 0.0 && cut <= duration {
+                painter.vline(x_of(cut), rect.y_range(), Stroke::new(1.5, COL_GREEN));
+            }
+        }
+
         let progress = audio.progress(job_id, duration);
         let px = rect.left() + progress * rect.width();
         painter.vline(px, rect.y_range(), Stroke::new(1.0, Color32::from_rgb(0xf0, 0xf2, 0xf6)));
@@ -530,6 +653,7 @@ impl DetailView {
                         if !audio.loaded(job_id) {
                             audio.toggle(job_id, base);
                         }
+                        audio.set_stream_info(job_id, duration, is_complete);
                         audio.seek(job_id, t);
                     }
                 }
@@ -580,9 +704,99 @@ impl DetailView {
                 dit_seed: Some(self.rerender_seed),
                 dit_shift: self.rerender_shift_enabled.then_some(self.rerender_shift),
                 loudness_target: self.rerender_loudness_enabled.then_some(self.rerender_loudness),
+                streaming: None,
             }));
         }
         let _ = job;
+    }
+
+    fn retake_controls(
+        &mut self,
+        ui: &mut Ui,
+        job: &Job,
+        audio: &AudioPlayer,
+        experimental_score_edit: bool,
+        action: &mut Option<DetailAction>,
+    ) {
+        THEME.header(ui, "Retake from checkpoint");
+        if !job.has_checkpoint {
+            ui.label(THEME.muted("No checkpoint stored for this song (cleaned or legacy): retake unavailable."));
+            return;
+        }
+        if job.committed_seconds <= 0.0 && job.duration_seconds <= 0.0 {
+            ui.label(THEME.muted("No committed audio to retake from."));
+            return;
+        }
+        let max_cut = if job.committed_seconds > 0.0 {
+            job.committed_seconds
+        } else {
+            job.duration_seconds
+        };
+        ui.horizontal_wrapped(|ui| {
+            if self.cut_marker.is_none() {
+                self.cut_marker = Some((audio.position(&job.id)).clamp(0.0, max_cut));
+            }
+            ui.label(THEME.muted("cut at"));
+            let mut cut = self.cut_marker.unwrap_or(0.0);
+            if ui
+                .add(egui::DragValue::new(&mut cut).speed(0.08).range(0.0..=max_cut).suffix(" s"))
+                .changed()
+            {
+                self.cut_marker = Some(cut);
+            }
+            let frame = (cut * 25.0).floor() as i32;
+            let even = frame - (frame % 2);
+            ui.label(THEME.mono(format!("frame {even} ({:.2}s on 0.08s even grid)", even as f64 / 25.0)));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.retake_seed_enabled, "new seed");
+            ui.add_enabled(
+                self.retake_seed_enabled,
+                egui::DragValue::new(&mut self.retake_seed).speed(1).range(0..=u32::MAX as i64),
+            );
+            let cut = self.cut_marker.unwrap_or(0.0).clamp(0.0, max_cut);
+            let can_retake = max_cut > 0.0;
+            if ui
+                .add_enabled(can_retake, egui::Button::new("Retake from cut"))
+                .on_hover_text("Keep the locked prefix, regenerate forward in a new child job")
+                .clicked()
+            {
+                *action = Some(DetailAction::Retake(RetakeRequest {
+                    cut_seconds: Some(cut),
+                    seed: self.retake_seed_enabled.then_some(self.retake_seed),
+                    abc_prefix: String::new(),
+                }));
+            }
+            ui.label(THEME.muted("creates a new song; this parent stays untouched"));
+        });
+        if experimental_score_edit && job.use_abc {
+            ui.collapsing("Score retake (experimental ABC)", |ui| {
+                ui.label(THEME.muted(
+                    "Paste the parent's ABC score up to a complete bar boundary; the LM continues from there in a new child job.",
+                ));
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.abc_prefix)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("X:1\n...\nK:C\nCDEF GABC |"),
+                );
+                let prefix = self.abc_prefix.trim();
+                let boundary = prefix.ends_with('|') || prefix.ends_with(']') || prefix.ends_with(':');
+                if !prefix.is_empty() && !boundary {
+                    ui.label(RichText::new("prefix must end at a bar boundary (|, ], : or K: line)").small().color(THEME.status_warn));
+                }
+                if ui
+                    .add_enabled(!prefix.is_empty() && boundary, egui::Button::new("Retake score past prefix"))
+                    .clicked()
+                {
+                    *action = Some(DetailAction::Retake(RetakeRequest {
+                        cut_seconds: None,
+                        seed: self.retake_seed_enabled.then_some(self.retake_seed),
+                        abc_prefix: prefix.to_string(),
+                    }));
+                }
+            });
+        }
     }
 
     fn log_section(&mut self, ui: &mut Ui, detail: &JobDetail, base: &str) {

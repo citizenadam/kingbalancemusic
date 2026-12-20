@@ -16,7 +16,7 @@ use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -248,6 +248,7 @@ async fn handle_status(State(state): State<Arc<AppState>>) -> Response {
         defaults: state.mgr.defaults(),
         warnings,
         runtime: caps,
+        experimental_score_edit: state.mgr.experimental_score_edit,
     })
 }
 
@@ -322,8 +323,55 @@ async fn handle_delete_job(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match state.mgr.delete_job(&id) {
-        Ok(()) => json_ok(json!({"deleted": id})),
+        Ok(freed_bytes) => json_ok(json!({"deleted": id, "freedBytes": freed_bytes})),
         Err(err) => json_err(StatusCode::BAD_REQUEST, &err),
+    }
+}
+
+async fn handle_retake(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let req: RetakeRequest = if body.is_empty() {
+        RetakeRequest::default()
+    } else {
+        match decode_body(&body) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        }
+    };
+    match state.mgr.retake_job(&id, req) {
+        Ok(job) => (StatusCode::CREATED, Json(job)).into_response(),
+        Err(err) => json_err(StatusCode::BAD_REQUEST, &err),
+    }
+}
+
+async fn handle_clean_checkpoint(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.mgr.clean_checkpoint(&id) {
+        Ok(freed_bytes) => json_ok(json!({"freedBytes": freed_bytes})),
+        Err(err) => json_err(StatusCode::BAD_REQUEST, &err),
+    }
+}
+
+async fn handle_clean_all_checkpoints(State(state): State<Arc<AppState>>) -> Response {
+    match state.mgr.clean_all_checkpoints() {
+        Ok((count, freed_bytes)) => json_ok(BulkCleanResponse { count, freed_bytes }),
+        Err(err) => json_err(StatusCode::BAD_REQUEST, &err),
+    }
+}
+
+async fn handle_disk(State(state): State<Arc<AppState>>) -> Response {
+    let mgr = Arc::clone(&state.mgr);
+    match tokio::task::spawn_blocking(move || mgr.disk_usage()).await {
+        Ok(usage) => json_ok(usage),
+        Err(err) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("disk usage failed: {err}"),
+        ),
     }
 }
 
@@ -364,9 +412,6 @@ async fn handle_waveform(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(path) = state.mgr.song_path(&id) else {
-        return json_err(StatusCode::NOT_FOUND, "audio not ready");
-    };
     let mut buckets = 600usize;
     if let Some(raw) = query.get("buckets") {
         match raw.parse::<usize>() {
@@ -374,7 +419,30 @@ async fn handle_waveform(
             Err(_) => return json_err(StatusCode::BAD_REQUEST, "buckets must be an integer"),
         }
     }
-    match tokio::task::spawn_blocking(move || media::waveform_from_wav(&path, buckets)).await {
+    let wav = state.mgr.song_path(&id);
+    if let Some(path) = wav {
+        return match tokio::task::spawn_blocking(move || media::waveform_from_wav(&path, buckets))
+            .await
+        {
+            Ok(Ok(wf)) => json_ok(wf),
+            Ok(Err(err)) => json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("waveform failed: {err}"),
+            ),
+            Err(err) => json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("waveform failed: {err}"),
+            ),
+        };
+    }
+    let stream = state.mgr.stream_path(&id);
+    let has_job = state.mgr.job_state(&id).is_some();
+    if !has_job || !stream.is_file() {
+        return json_err(StatusCode::NOT_FOUND, "audio not ready");
+    }
+    match tokio::task::spawn_blocking(move || media::waveform_from_f32(&stream, buckets, None))
+        .await
+    {
         Ok(Ok(wf)) => json_ok(wf),
         Ok(Err(err)) => json_err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -391,10 +459,25 @@ async fn handle_markers(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let Some(path) = state.mgr.song_path(&id) else {
-        return json_err(StatusCode::NOT_FOUND, "audio not ready");
+    let (path, provisional) = if let Some(path) = state.mgr.song_path(&id) {
+        (path, false)
+    } else {
+        let stream = state.mgr.stream_path(&id);
+        if state.mgr.job_state(&id).is_some() && stream.is_file() {
+            (stream, true)
+        } else {
+            return json_err(StatusCode::NOT_FOUND, "audio not ready");
+        }
     };
-    match tokio::task::spawn_blocking(move || media::clip_markers(&path)).await {
+    match tokio::task::spawn_blocking(move || {
+        if provisional {
+            media::clip_markers_from_f32(&path)
+        } else {
+            media::clip_markers(&path)
+        }
+    })
+    .await
+    {
         Ok(Ok(marks)) => json_ok(marks),
         Ok(Err(err)) => json_err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -501,6 +584,7 @@ struct Flags {
     runs: String,
     python: String,
     devices: String,
+    experimental_score_edit: bool,
 }
 
 impl Default for Flags {
@@ -511,6 +595,7 @@ impl Default for Flags {
             runs: "./runs".into(),
             python: "./.venv/bin/python".into(),
             devices: "cuda:0".into(),
+            experimental_score_edit: false,
         }
     }
 }
@@ -524,6 +609,14 @@ fn parse_flags() -> Flags {
             Some((n, v)) => (n.to_string(), Some(v.to_string())),
             None => (args[i].clone(), None),
         };
+        if matches!(
+            name.as_str(),
+            "-experimental-score-edit" | "--experimental-score-edit"
+        ) {
+            flags.experimental_score_edit = true;
+            i += 1;
+            continue;
+        }
         let mut value = inline;
         if value.is_none() && i + 1 < args.len() {
             value = Some(args[i + 1].clone());
@@ -537,7 +630,7 @@ fn parse_flags() -> Flags {
             "-devices" | "--devices" => flags.devices = value.unwrap_or(flags.devices),
             "-h" | "--help" => {
                 println!(
-                    "Usage: kingbalance-server [-addr 127.0.0.1:8434] [-models dir1,dir2] [-runs ./runs] [-python ./.venv/bin/python] [-devices cuda:0]"
+                    "Usage: kingbalance-server [-addr 127.0.0.1:8434] [-models dir1,dir2] [-runs ./runs] [-python ./.venv/bin/python] [-devices cuda:0] [-experimental-score-edit]"
                 );
                 std::process::exit(0);
             }
@@ -635,6 +728,7 @@ async fn main() {
         python.clone(),
         flags.devices.clone(),
         cwd.clone(),
+        flags.experimental_score_edit,
     ));
     if let Err(err) = mgr.start() {
         eprintln!("manager start: {err}");
@@ -671,6 +765,10 @@ async fn main() {
         .route("/api/jobs/{id}", get(handle_job).delete(handle_delete_job))
         .route("/api/jobs/{id}/cancel", post(handle_cancel))
         .route("/api/jobs/{id}/rerender", post(handle_rerender))
+        .route("/api/jobs/{id}/retake", post(handle_retake))
+        .route("/api/jobs/{id}/checkpoint", delete(handle_clean_checkpoint))
+        .route("/api/checkpoints/clean", post(handle_clean_all_checkpoints))
+        .route("/api/disk", get(handle_disk))
         .route("/api/jobs/{id}/audio", get(exports::handle_audio))
         .route("/api/jobs/{id}/waveform", get(handle_waveform))
         .route("/api/jobs/{id}/markers", get(handle_markers))

@@ -172,6 +172,23 @@ pub struct Job {
     pub has_plan: bool,
     pub model_path: String,
     pub load_seconds: f64,
+    pub streaming: bool,
+    pub committed_seconds: f64,
+    pub windows_rendered: i32,
+    pub first_audio_seconds: f64,
+    pub stream_buffer_seconds: f64,
+    pub has_checkpoint: bool,
+    pub checkpoint_bytes: i64,
+    pub dir_bytes: i64,
+    pub retake_of: String,
+    pub cut_seconds: f64,
+    pub cut_frame: i32,
+    pub retake_kind: String,
+    pub checkpoint_interval_seconds: f64,
+    pub experimental: bool,
+    pub score: String,
+    pub score_semitones: i32,
+    pub score_octaves: i32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -254,6 +271,7 @@ camel_struct!(Status {
     defaults: Defaults,
     warnings: Vec<BackendWarning>,
     runtime: RuntimeCaps,
+    experimental_score_edit: bool,
 });
 
 camel_struct!(JobsResponse {
@@ -291,6 +309,11 @@ camel_struct!(GenerateRequest {
     kernel_flags: String,
     offload_mode: String,
     model: String,
+    streaming: Option<bool>,
+    checkpoint_interval_seconds: Option<f64>,
+    score: String,
+    score_semitones: Option<i32>,
+    score_octaves: Option<i32>,
 });
 
 camel_struct!(RerenderRequest {
@@ -299,6 +322,49 @@ camel_struct!(RerenderRequest {
     dit_seed: Option<i64>,
     dit_shift: Option<f64>,
     loudness_target: Option<f64>,
+    streaming: Option<bool>,
+});
+
+camel_struct!(RetakeRequest {
+    cut_seconds: Option<f64>,
+    seed: Option<i64>,
+    abc_prefix: String,
+});
+
+camel_struct!(BulkCleanResponse {
+    count: i32,
+    freed_bytes: i64,
+});
+
+camel_struct!(DiskCategories {
+    audio: i64,
+    checkpoints: i64,
+    tokens_manifests: i64,
+    logs: i64,
+    presets_other: i64,
+});
+
+camel_struct!(DiskModel {
+    id: String,
+    bytes: i64,
+});
+
+camel_struct!(DiskJob {
+    id: String,
+    bytes: i64,
+    checkpoint_bytes: i64,
+    state: String,
+    has_audio: bool,
+});
+
+camel_struct!(DiskUsage {
+    path: String,
+    total_bytes: i64,
+    free_bytes: i64,
+    runs_bytes: i64,
+    categories: DiskCategories,
+    models: Vec<DiskModel>,
+    largest_jobs: Vec<DiskJob>,
 });
 
 // Starts a plan-only (CoT) job.
@@ -340,6 +406,10 @@ camel_struct!(RenderPlanRequest {
     dit_shift: Option<f64>,
     loudness_target: Option<f64>,
     model: String,
+    streaming: Option<bool>,
+    score: String,
+    score_semitones: Option<i32>,
+    score_octaves: Option<i32>,
 });
 
 camel_struct!(Waveform {

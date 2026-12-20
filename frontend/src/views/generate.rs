@@ -73,6 +73,11 @@ pub struct GenerateView {
     pub attention: String,
     pub kernel_flags: String,
     pub offload_mode: String,
+    pub streaming: bool,
+    pub checkpoint_interval: f64,
+    pub score: String,
+    pub score_semitones: i32,
+    pub score_octaves: i32,
     // Workflow state.
     pub plan_mode: bool,
     pub plan_job: Option<String>,
@@ -125,6 +130,11 @@ impl GenerateView {
             attention: String::new(),
             kernel_flags: String::new(),
             offload_mode: String::new(),
+            streaming: true,
+            checkpoint_interval: 30.0,
+            score: String::new(),
+            score_semitones: 0,
+            score_octaves: 0,
             plan_mode: false,
             plan_job: None,
             plan: None,
@@ -213,6 +223,13 @@ impl GenerateView {
         if let Some(v) = job.loudness_target {
             self.loudness_target = v;
         }
+        self.streaming = job.streaming;
+        if job.checkpoint_interval_seconds > 0.0 {
+            self.checkpoint_interval = job.checkpoint_interval_seconds;
+        }
+        self.score = job.score.clone();
+        self.score_semitones = job.score_semitones;
+        self.score_octaves = job.score_octaves;
         if let Some(s) = &job.sampling {
             if let Some(r) = &s.plan {
                 self.plan_recipe = r.clone();
@@ -296,6 +313,15 @@ impl GenerateView {
                 self.music_recipe = r.clone();
             }
         }
+        if let Some(v) = req.streaming {
+            self.streaming = v;
+        }
+        if let Some(v) = req.checkpoint_interval_seconds {
+            self.checkpoint_interval = v;
+        }
+        self.score = req.score.clone();
+        self.score_semitones = req.score_semitones.unwrap_or(0);
+        self.score_octaves = req.score_octaves.unwrap_or(0);
         self.message = Some((true, "Preset loaded".to_string()));
     }
 
@@ -378,6 +404,11 @@ impl GenerateView {
             kernel_flags: self.kernel_flags.clone(),
             offload_mode: self.offload_mode.clone(),
             model: self.model.clone(),
+            streaming: Some(self.streaming),
+            checkpoint_interval_seconds: Some(self.checkpoint_interval),
+            score: self.score.trim().to_string(),
+            score_semitones: Some(self.score_semitones),
+            score_octaves: Some(self.score_octaves),
         }
     }
 
@@ -413,6 +444,10 @@ impl GenerateView {
             dit_shift: self.shift_enabled.then_some(self.dit_shift),
             loudness_target: self.loudness_enabled.then_some(self.loudness_target),
             model: self.model.clone(),
+            streaming: Some(self.streaming),
+            score: self.score.trim().to_string(),
+            score_semitones: Some(self.score_semitones),
+            score_octaves: Some(self.score_octaves),
         })
     }
 
@@ -564,6 +599,20 @@ impl GenerateView {
             );
             ui.label(THEME.muted("cap; the plan decides the song length"));
         });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.streaming, "Streaming")
+                .on_hover_text("Publish audio as windows commit (default). Uncheck to render the whole song at once.");
+            ui.label(THEME.muted("checkpoint every"));
+            ui.add(
+                egui::DragValue::new(&mut self.checkpoint_interval)
+                    .speed(0.5)
+                    .range(0.05..=3600.0)
+                    .suffix(" s"),
+            );
+            if self.checkpoint_interval < 1.0 {
+                ui.label(RichText::new("sub-second saves cost disk/I/O").small().color(THEME.status_warn));
+            }
+        });
 
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.use_plan, "Plan (CoT)");
@@ -581,6 +630,23 @@ impl GenerateView {
                 ui.add(egui::DragValue::new(&mut self.max_abc_tokens).speed(64).range(256..=8192));
             }
         });
+        if status.map(|s| s.experimental_score_edit).unwrap_or(false) {
+            ui.collapsing("Given score (experimental ABC condition)", |ui| {
+                ui.label(THEME.muted("K: line + complete bars; requires full LM+CUDA validation"));
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.score)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("X:1\nT:Title\nM:4/4\nL:1/8\nK:C\nCDEF GABC |"),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(THEME.muted("semitones"));
+                    ui.add(egui::DragValue::new(&mut self.score_semitones).speed(1).range(-12..=12));
+                    ui.label(THEME.muted("octaves"));
+                    ui.add(egui::DragValue::new(&mut self.score_octaves).speed(1).range(-2..=2));
+                });
+            });
+        }
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.temp_enabled, "Temp");
             if self.temp_enabled {
@@ -781,6 +847,25 @@ impl GenerateView {
                     !self.dit_seed_follow,
                     egui::DragValue::new(&mut self.dit_seed).speed(1).range(0..=u32::MAX as i64),
                 );
+            });
+            ui.end_row();
+            ui.label(THEME.muted("checkpoint cadence"));
+            ui.horizontal(|ui| {
+                if ui.small_button("5 s").clicked() {
+                    self.checkpoint_interval = 5.0;
+                }
+                if ui.small_button("30 s (default)").clicked() {
+                    self.checkpoint_interval = 30.0;
+                }
+                ui.add(
+                    egui::DragValue::new(&mut self.checkpoint_interval)
+                        .speed(0.25)
+                        .range(0.05..=3600.0)
+                        .suffix(" s"),
+                );
+                if self.checkpoint_interval < 1.0 {
+                    ui.label(RichText::new("sub-second saves cost disk/I/O").small().color(THEME.status_warn));
+                }
             });
             ui.end_row();
         });

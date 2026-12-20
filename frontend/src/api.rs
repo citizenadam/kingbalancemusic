@@ -170,6 +170,23 @@ pub struct Job {
     pub has_tokens: bool,
     pub has_plan: bool,
     pub load_seconds: f64,
+    pub streaming: bool,
+    pub committed_seconds: f64,
+    pub windows_rendered: i32,
+    pub first_audio_seconds: f64,
+    pub stream_buffer_seconds: f64,
+    pub has_checkpoint: bool,
+    pub checkpoint_bytes: i64,
+    pub dir_bytes: i64,
+    pub retake_of: String,
+    pub cut_seconds: f64,
+    pub cut_frame: i32,
+    pub retake_kind: String,
+    pub checkpoint_interval_seconds: f64,
+    pub experimental: bool,
+    pub score: String,
+    pub score_semitones: i32,
+    pub score_octaves: i32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -252,6 +269,7 @@ pub struct Status {
     pub defaults: Defaults,
     pub warnings: Vec<BackendWarning>,
     pub runtime: RuntimeCaps,
+    pub experimental_score_edit: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -317,6 +335,16 @@ pub struct GenerateRequest {
     pub offload_mode: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub streaming: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_interval_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub score: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score_semitones: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score_octaves: Option<i32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -332,6 +360,65 @@ pub struct RerenderRequest {
     pub dit_shift: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loudness_target: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub streaming: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RetakeRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub abc_prefix: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BulkCleanResponse {
+    pub count: i32,
+    pub freed_bytes: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DiskCategories {
+    pub audio: i64,
+    pub checkpoints: i64,
+    pub tokens_manifests: i64,
+    pub logs: i64,
+    pub presets_other: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DiskModel {
+    pub id: String,
+    pub bytes: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DiskJob {
+    pub id: String,
+    pub bytes: i64,
+    pub checkpoint_bytes: i64,
+    pub state: String,
+    pub has_audio: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DiskUsage {
+    pub path: String,
+    pub total_bytes: i64,
+    pub free_bytes: i64,
+    pub runs_bytes: i64,
+    pub categories: DiskCategories,
+    pub models: Vec<DiskModel>,
+    pub largest_jobs: Vec<DiskJob>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -388,6 +475,14 @@ pub struct RenderPlanRequest {
     pub loudness_target: Option<f64>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub streaming: Option<bool>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub score: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score_semitones: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score_octaves: Option<i32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -449,8 +544,12 @@ pub enum ApiEvent {
     Markers(String, Result<ClipMarkers, String>),
     Created(Result<Job, String>),
     Rerendered(Result<Job, String>),
+    Retaken(Result<Job, String>),
     Cancelled(Result<(), String>),
-    Deleted(Result<String, String>),
+    Deleted(Result<(String, i64), String>),
+    CheckpointCleaned(Result<(String, i64), String>),
+    CheckpointsCleaned(Result<BulkCleanResponse, String>),
+    Disk(Result<DiskUsage, String>),
     PlanCreated(Result<Job, String>),
     PlanLoaded(String, Result<PlanResult, String>),
     PlanRendered(Result<Job, String>),
@@ -675,8 +774,16 @@ impl Api {
         let ctx = self.ctx.clone();
         let id = id.to_string();
         ehttp::fetch(request, move |res| {
+            #[derive(Deserialize)]
+            struct FreedResponse {
+                #[serde(default)]
+                freed_bytes: i64,
+            }
             let out = match res {
-                Ok(resp) if (200..300).contains(&resp.status) => Ok(id.clone()),
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    let freed = resp.json::<FreedResponse>().map(|r| r.freed_bytes).unwrap_or(0);
+                    Ok((id.clone(), freed))
+                }
                 Ok(resp) => Err(resp
                     .json::<ErrorResponse>()
                     .map(|e| e.error)
@@ -686,5 +793,60 @@ impl Api {
             let _ = tx.send(ApiEvent::Deleted(out));
             ctx.request_repaint();
         });
+    }
+
+    pub fn retake(&self, id: &str, req: &RetakeRequest) {
+        self.post(&format!("/api/jobs/{id}/retake"), req, ApiEvent::Retaken);
+    }
+
+    pub fn clean_checkpoint(&self, id: &str) {
+        let request = ehttp::Request::delete(&self.url(&format!("/api/jobs/{id}/checkpoint")));
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let id = id.to_string();
+        ehttp::fetch(request, move |res| {
+            #[derive(Deserialize)]
+            struct FreedResponse {
+                #[serde(default)]
+                freed_bytes: i64,
+            }
+            let out = match res {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    let freed = resp.json::<FreedResponse>().map(|r| r.freed_bytes).unwrap_or(0);
+                    Ok((id.clone(), freed))
+                }
+                Ok(resp) => Err(resp
+                    .json::<ErrorResponse>()
+                    .map(|e| e.error)
+                    .unwrap_or_else(|_| format!("HTTP {}", resp.status))),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(ApiEvent::CheckpointCleaned(out));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn clean_all_checkpoints(&self) {
+        let request = ehttp::Request::post(self.url("/api/checkpoints/clean"), Vec::new());
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        ehttp::fetch(request, move |res| {
+            let out: Result<BulkCleanResponse, String> = match res {
+                Ok(resp) if (200..300).contains(&resp.status) => resp
+                    .json::<BulkCleanResponse>()
+                    .map_err(|e| format!("decode error: {e}")),
+                Ok(resp) => Err(resp
+                    .json::<ErrorResponse>()
+                    .map(|e| e.error)
+                    .unwrap_or_else(|_| format!("HTTP {}", resp.status))),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(ApiEvent::CheckpointsCleaned(out));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn disk(&self) {
+        self.get("/api/disk", ApiEvent::Disk);
     }
 }
