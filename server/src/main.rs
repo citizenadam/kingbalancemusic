@@ -552,6 +552,32 @@ async fn handle_presets_post(State(state): State<Arc<AppState>>, body: Bytes) ->
     }
 }
 
+async fn handle_rename(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let req: RenameRequest = match decode_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match state.mgr.rename_job(&id, &req.title) {
+        Ok(detail) => json_ok(detail),
+        Err(err) => json_err(StatusCode::BAD_REQUEST, &err),
+    }
+}
+
+async fn handle_bulk_delete(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let req: BulkDeleteRequest = match decode_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match state.mgr.bulk_delete(&req.states) {
+        Ok((deleted, failed)) => json_ok(BulkDeleteResponse { deleted, failed }),
+        Err(err) => json_err(StatusCode::BAD_REQUEST, &err),
+    }
+}
+
 async fn handle_model_download(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -775,6 +801,8 @@ async fn main() {
         .route("/api/jobs/{id}/log", get(handle_log))
         .route("/api/jobs/{id}/plan", get(handle_plan_get))
         .route("/api/jobs/{id}/export/{kind}", get(exports::handle_export))
+        .route("/api/jobs/{id}/title", post(handle_rename))
+        .route("/api/bulk-delete", post(handle_bulk_delete))
         .route("/api/plan", post(handle_plan_create))
         .route("/api/plan/render", post(handle_plan_render))
         .route(

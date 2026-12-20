@@ -664,6 +664,9 @@ impl Manager {
             if job.model_path.is_empty() {
                 job.model_path = self.default_model.to_string_lossy().into_owned();
             }
+            if job.title.is_empty() {
+                job.title = job.caption.clone();
+            }
             // Legacy records never stored a context; the runtime used the 10240 default.
             if !(1024..=16384).contains(&job.context) {
                 job.context = 10240;
@@ -1078,6 +1081,7 @@ impl Manager {
             } else {
                 "Queued".into()
             },
+            title: caption.clone(),
             caption,
             lyrics: req.lyrics.clone(),
             seed: def.seed,
@@ -1227,6 +1231,7 @@ impl Manager {
             state: STATE_QUEUED.into(),
             stage: STAGE_QUEUED.into(),
             stage_detail: "Queued (plan only)".into(),
+            title: req.caption.trim().to_string(),
             caption: req.caption.trim().to_string(),
             lyrics: req.lyrics.clone(),
             seed: def.seed,
@@ -1324,6 +1329,7 @@ impl Manager {
             state: STATE_QUEUED.into(),
             stage: STAGE_QUEUED.into(),
             stage_detail: "Queued (render from plan)".into(),
+            title: plan.caption.clone(),
             caption: plan.caption.clone(),
             lyrics: plan.lyrics.clone(),
             seed: plan.lm_seed,
@@ -1452,6 +1458,11 @@ impl Manager {
             state: STATE_QUEUED.into(),
             stage: STAGE_QUEUED.into(),
             stage_detail: "Queued (cached LM tokens)".into(),
+            title: if orig.title.is_empty() {
+                orig.caption.clone()
+            } else {
+                orig.title.clone()
+            },
             caption: orig.caption.clone(),
             lyrics: orig.lyrics.clone(),
             seed: orig.seed,
@@ -1895,6 +1906,61 @@ impl Manager {
         fs::remove_dir_all(self.job_dir(id)).map_err(|e| e.to_string())?;
         self.invalidate_disk_cache();
         Ok(freed)
+    }
+
+    /// Renames the display title. The provenance record keeps the original caption.
+    pub fn rename_job(&self, id: &str, title: &str) -> Result<JobDetail, String> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err("title is required".into());
+        }
+        if title.chars().count() > 200 {
+            return Err("title must be at most 200 characters".into());
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            let Some(job) = st.jobs.get_mut(id) else {
+                return Err("job not found".into());
+            };
+            if job.state == STATE_RUNNING {
+                return Err("cannot rename a running song".into());
+            }
+            job.title = title.to_string();
+            let snapshot = job.clone();
+            self.persist(&snapshot);
+        }
+        self.get_job(id).ok_or_else(|| "job not found".into())
+    }
+
+    /// Deletes every finished job whose state is in `states`.
+    /// Queued and running jobs are never deleted.
+    pub fn bulk_delete(&self, states: &[String]) -> Result<(i64, i64), String> {
+        let allowed = [STATE_COMPLETE, STATE_ERROR, STATE_CANCELLED];
+        let wanted: Vec<&str> = states
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|s| allowed.contains(s))
+            .collect();
+        if wanted.is_empty() {
+            return Err("states must name complete, error or cancelled jobs".into());
+        }
+        let ids: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            st.jobs
+                .values()
+                .filter(|j| wanted.contains(&j.state.as_str()))
+                .map(|j| j.id.clone())
+                .collect()
+        };
+        let mut deleted = 0i64;
+        let mut failed = 0i64;
+        for id in ids {
+            match self.delete_job(&id) {
+                Ok(_) => deleted += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        Ok((deleted, failed))
     }
 
     pub fn cancel_job(&self, id: &str) -> Result<(), String> {

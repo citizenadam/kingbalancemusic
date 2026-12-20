@@ -331,6 +331,29 @@ impl App {
                     }
                     Err(err) => self.toast = Some((false, err)),
                 },
+                ApiEvent::Renamed(res) => match res {
+                    Ok(id) => {
+                        self.toast = Some((true, format!("Renamed {id}")));
+                        self.reset_poll();
+                    }
+                    Err(err) => self.toast = Some((false, err)),
+                },
+                ApiEvent::BulkDeleted(res) => match res {
+                    Ok((deleted, failed)) => {
+                        self.toast = Some((
+                            true,
+                            if failed > 0 {
+                                format!("Deleted {deleted} songs; {failed} failed")
+                            } else {
+                                format!("Deleted {deleted} songs")
+                            },
+                        ));
+                        self.selected = None;
+                        self.detail = None;
+                        self.reset_poll();
+                    }
+                    Err(err) => self.toast = Some((false, err)),
+                },
                 ApiEvent::DownloadAction(res) => match res {
                     Ok(model) => {
                         self.toast = Some((true, format!("Download request sent for {model}")));
@@ -945,6 +968,9 @@ impl eframe::App for App {
                     self.waveform_for.clear();
                     self.last_detail_poll = -100.0;
                 }
+                if let Some(states) = self.library.bulk_request.take() {
+                    self.api.bulk_delete(&states);
+                }
                 ui.add_space(6.0);
                 THEME.hairline(ui);
                 let mut action: Option<DetailAction> = None;
@@ -1004,6 +1030,11 @@ impl eframe::App for App {
                         }
                         DetailAction::SelectJob(id) => self.select(id),
                         DetailAction::LoadIntoForm(job) => self.gen.load_from_job(&job),
+                        DetailAction::Rename(title) => {
+                            if let Some(id) = self.selected.clone() {
+                                self.api.rename(&id, &title);
+                            }
+                        }
                     }
                 }
             });

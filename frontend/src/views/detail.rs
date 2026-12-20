@@ -13,6 +13,7 @@ pub enum DetailAction {
     CleanCheckpoint,
     SelectJob(String),
     LoadIntoForm(Job),
+    Rename(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,6 +42,7 @@ pub struct DetailView {
     pub retake_seed_enabled: bool,
     pub retake_seed: i64,
     pub abc_prefix: String,
+    pub title_edit: String,
 }
 
 impl DetailView {
@@ -64,6 +66,7 @@ impl DetailView {
             retake_seed_enabled: false,
             retake_seed: 42,
             abc_prefix: String::new(),
+            title_edit: String::new(),
         }
     }
 
@@ -95,6 +98,7 @@ impl DetailView {
         self.retake_seed_enabled = false;
         self.retake_seed = job.seed.wrapping_add(1);
         self.abc_prefix.clear();
+        self.title_edit = if job.title.is_empty() { job.caption.clone() } else { job.title.clone() };
     }
 
     pub fn show(
@@ -114,12 +118,26 @@ impl DetailView {
         ui.horizontal_wrapped(|ui| {
             let color = state_color(&job.state);
             THEME.pill(ui, state_label(&job.state), color);
-            ui.label(RichText::new(ellipsis(&job.caption, 70)).strong().size(14.0));
+            let title = if job.title.is_empty() { &job.caption } else { &job.title };
+            ui.label(RichText::new(ellipsis(title, 70)).strong().size(14.0));
             if job.streaming {
                 THEME.pill(ui, "streaming", COL_ACCENT);
             }
             if job.experimental {
                 THEME.pill(ui, "experimental", THEME.status_warn);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(THEME.muted("Title"));
+            let resp = ui.add(egui::TextEdit::singleline(&mut self.title_edit).desired_width(320.0));
+            let current = if job.title.is_empty() { &job.caption } else { &job.title };
+            let dirty = !self.title_edit.trim().is_empty() && self.title_edit.trim() != current.trim();
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let editable = job.state != "running";
+            if ui.add_enabled(dirty && editable, egui::Button::new("Rename")).clicked()
+                || (dirty && editable && enter)
+            {
+                action = Some(DetailAction::Rename(self.title_edit.trim().to_string()));
             }
         });
         ui.horizontal_wrapped(|ui| {

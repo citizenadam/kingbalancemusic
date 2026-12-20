@@ -124,6 +124,7 @@ pub struct Job {
     pub stage_detail: String,
     pub stage_index: i32,
     pub caption: String,
+    pub title: String,
     pub lyrics: String,
     pub seed: i64,
     pub dit_seed: i64,
@@ -557,6 +558,8 @@ pub enum ApiEvent {
     Queue(Result<QueueResponse, String>),
     Diagnostics(Result<DiagnosticsResponse, String>),
     GpuState(Result<bool, String>),
+    Renamed(Result<String, String>),
+    BulkDeleted(Result<(i64, i64), String>),
     DownloadAction(Result<String, String>),
 }
 
@@ -727,6 +730,42 @@ impl Api {
             &(),
             |res: Result<DownloadResponse, String>| ApiEvent::DownloadAction(res.map(|r| r.model)),
         );
+    }
+
+    /// POST /api/jobs/:id/title: rename the display title.
+    pub fn rename(&self, id: &str, title: &str) {
+        #[derive(Serialize)]
+        struct RenameRequest<'a> {
+            title: &'a str,
+        }
+        #[derive(Deserialize)]
+        struct JobRef {
+            #[serde(default)]
+            id: String,
+        }
+        self.post(
+            &format!("/api/jobs/{id}/title"),
+            &RenameRequest { title },
+            |res: Result<JobRef, String>| ApiEvent::Renamed(res.map(|r| r.id)),
+        );
+    }
+
+    /// POST /api/bulk-delete: delete all finished jobs in the given states.
+    pub fn bulk_delete(&self, states: &[String]) {
+        #[derive(Serialize)]
+        struct BulkRequest<'a> {
+            states: &'a [String],
+        }
+        #[derive(Deserialize)]
+        struct BulkResponse {
+            #[serde(default)]
+            deleted: i64,
+            #[serde(default)]
+            failed: i64,
+        }
+        self.post("/api/bulk-delete", &BulkRequest { states }, |res: Result<BulkResponse, String>| {
+            ApiEvent::BulkDeleted(res.map(|r| (r.deleted, r.failed)))
+        });
     }
 
     pub fn cancel(&self, id: &str) {

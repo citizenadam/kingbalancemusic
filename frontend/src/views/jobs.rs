@@ -7,7 +7,7 @@ use crate::api::Job;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SortCol {
     Status,
-    Caption,
+    Title,
     Seed,
     Meta,
     Length,
@@ -21,17 +21,25 @@ pub struct LibraryView {
     pub sort: SortCol,
     pub desc: bool,
     pub filter: String,
+    pub pending_bulk: Option<Vec<String>>,
+    pub bulk_request: Option<Vec<String>>,
 }
 
 impl LibraryView {
     pub fn new() -> Self {
-        Self { sort: SortCol::Time, desc: true, filter: String::new() }
+        Self {
+            sort: SortCol::Time,
+            desc: true,
+            filter: String::new(),
+            pending_bulk: None,
+            bulk_request: None,
+        }
     }
 
     fn sort_value(job: &Job, col: SortCol) -> f64 {
         match col {
             SortCol::Status => stage_rank(&job.state) as f64,
-            SortCol::Caption => 0.0,
+            SortCol::Title => 0.0,
             SortCol::Seed => job.seed as f64,
             SortCol::Meta => job.plan.as_ref().and_then(|p| p.bpm).unwrap_or(0) as f64,
             SortCol::Length => job.duration_seconds,
@@ -51,7 +59,7 @@ impl LibraryView {
             egui::ComboBox::from_id_salt("lib_sort")
                 .selected_text(match self.sort {
                     SortCol::Status => "status",
-                    SortCol::Caption => "caption",
+                    SortCol::Title => "title",
                     SortCol::Seed => "seed",
                     SortCol::Meta => "bpm/key",
                     SortCol::Length => "length",
@@ -64,7 +72,7 @@ impl LibraryView {
                     for (col, label) in [
                         (SortCol::Time, "created"),
                         (SortCol::Status, "status"),
-                        (SortCol::Caption, "caption"),
+                        (SortCol::Title, "title"),
                         (SortCol::Seed, "seed"),
                         (SortCol::Meta, "bpm/key"),
                         (SortCol::Length, "length"),
@@ -78,6 +86,41 @@ impl LibraryView {
             if ui.small_button(if self.desc { "↓" } else { "↑" }).clicked() {
                 self.desc = !self.desc;
             }
+            ui.separator();
+            egui::ComboBox::from_id_salt("bulk_ops")
+                .selected_text("Bulk")
+                .show_ui(ui, |ui| {
+                    for (label, states) in [
+                        ("Delete cancelled", vec!["cancelled".to_string()]),
+                        ("Delete failed", vec!["error".to_string()]),
+                        (
+                            "Delete cancelled + failed",
+                            vec!["cancelled".to_string(), "error".to_string()],
+                        ),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.pending_bulk = Some(states);
+                        }
+                    }
+                });
+            if let Some(states) = self.pending_bulk.clone() {
+                let count = jobs
+                    .iter()
+                    .filter(|j| states.iter().any(|s| s == &j.state))
+                    .count();
+                ui.label(
+                    RichText::new(format!("Delete {count} songs?"))
+                        .small()
+                        .color(THEME.status_warn),
+                );
+                if ui.small_button("Confirm").clicked() {
+                    self.bulk_request = Some(states);
+                    self.pending_bulk = None;
+                }
+                if ui.small_button("Keep").clicked() {
+                    self.pending_bulk = None;
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(THEME.muted(format!("{} songs", jobs.len())));
             });
@@ -88,6 +131,7 @@ impl LibraryView {
             .iter()
             .filter(|j| {
                 needle.is_empty()
+                    || j.title.to_ascii_lowercase().contains(&needle)
                     || j.caption.to_ascii_lowercase().contains(&needle)
                     || j.id.contains(&needle)
                     || j.state.contains(&needle)
@@ -95,7 +139,7 @@ impl LibraryView {
             .collect();
         rows.sort_by(|a, b| {
             let ord = match self.sort {
-                SortCol::Caption => a.caption.to_lowercase().cmp(&b.caption.to_lowercase()),
+                SortCol::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
                 SortCol::Time => a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)),
                 _ => Self::sort_value(a, self.sort)
                     .partial_cmp(&Self::sort_value(b, self.sort))
@@ -127,7 +171,7 @@ impl LibraryView {
             .column(Column::exact(52.0))
             .header(20.0, |mut header| {
                 for label in [
-                    "Status", "Caption", "Seed", "BPM/Key", "Length", "Steps", "LM/DiT/Total", "Tokens", "Checkpoint", "Time",
+                    "Status", "Title", "Seed", "BPM/Key", "Length", "Steps", "LM/DiT/Total", "Tokens", "Checkpoint", "Time",
                 ] {
                     header.col(|ui| {
                         ui.label(RichText::new(label).small().strong().color(COL_MUTED));
@@ -143,11 +187,12 @@ impl LibraryView {
                         ui.label(RichText::new(state_label(&job.state)).small().color(color));
                     });
                     row.col(|ui| {
+                        let title = if job.title.is_empty() { &job.caption } else { &job.title };
                         ui.add(
-                            egui::Label::new(RichText::new(ellipsis(&job.caption, 60)).small())
+                            egui::Label::new(RichText::new(ellipsis(title, 60)).small())
                                 .truncate(),
                         )
-                        .on_hover_text(&job.caption);
+                        .on_hover_text(title);
                     });
                     row.col(|ui| {
                         ui.label(RichText::new(job.seed.to_string()).monospace().small());

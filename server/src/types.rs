@@ -126,6 +126,7 @@ pub struct Job {
     pub stage_detail: String,
     pub stage_index: i32,
     pub caption: String,
+    pub title: String,
     pub lyrics: String,
     pub seed: i64,
     pub dit_seed: i64,
@@ -440,3 +441,16 @@ camel_struct!(PresetRequest {
 });
 
 camel_struct!(ErrorResponse { error: String });
+
+// RenameRequest changes the display title of a song without touching provenance.
+camel_struct!(RenameRequest { title: String });
+
+// BulkDeleteRequest removes every finished job in the named states.
+camel_struct!(BulkDeleteRequest {
+    states: Vec<String>,
+});
+
+camel_struct!(BulkDeleteResponse {
+    deleted: i64,
+    failed: i64,
+});
