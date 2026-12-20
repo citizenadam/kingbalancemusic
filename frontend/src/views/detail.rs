@@ -110,7 +110,6 @@ impl DetailView {
     ) -> Option<DetailAction> {
         let job = &detail.job;
         let mut action = None;
-        let has_audio = job.has_audio || job.committed_seconds > 0.0;
 
         ui.horizontal_wrapped(|ui| {
             let color = state_color(&job.state);
@@ -149,15 +148,6 @@ impl DetailView {
             if let Some(e) = &job.executed {
                 if e.cached_tokens {
                     THEME.pill(ui, "cached LM tokens", COL_ACCENT);
-                }
-            }
-            if has_audio {
-                if ui
-                    .button(if audio.is_playing(&job.id) { "Pause" } else { "Play" })
-                    .clicked()
-                {
-                    audio.toggle(&job.id, base);
-                    audio.set_stream_info(&job.id, job.committed_seconds, job.state == "complete");
                 }
             }
             if ui.button("Load into form").on_hover_text("Clone the requested parameters into the generate form").clicked() {
@@ -237,11 +227,9 @@ impl DetailView {
                 if ui.button("Save MP3").on_hover_text("Download a 320 kbps MP3 conversion").clicked() {
                     crate::download_url(&mp3_url, &format!("{stem}.mp3"));
                 }
-                ui.label(THEME.muted(if range.is_some() {
-                    "A/B loop range applied"
-                } else {
-                    "full song; set an A/B loop to cut"
-                }));
+                if range.is_some() {
+                    ui.label(THEME.muted("A/B loop range applied"));
+                }
             }
         });
 
