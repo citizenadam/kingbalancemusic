@@ -168,10 +168,11 @@ impl LibraryView {
             .column(Column::exact(110.0))
             .column(Column::exact(58.0))
             .column(Column::exact(72.0))
+            .column(Column::exact(62.0))
             .column(Column::exact(52.0))
             .header(20.0, |mut header| {
                 for label in [
-                    "Status", "Title", "Seed", "BPM/Key", "Length", "Steps", "LM/DiT/Total", "Tokens", "Checkpoint", "Time",
+                    "Status", "Title", "Seed", "BPM/Key", "Length", "Steps", "LM/DiT/Total", "Tokens", "Checkpoint", "Edits", "Time",
                 ] {
                     header.col(|ui| {
                         ui.label(RichText::new(label).small().strong().color(COL_MUTED));
@@ -239,6 +240,19 @@ impl LibraryView {
                             "—".to_string()
                         };
                         ui.label(RichText::new(text).monospace().small());
+                    });
+                    row.col(|ui| {
+                        let active = job.edits.iter().filter(|e| !e.undone).count();
+                        let text = if job.edits.is_empty() {
+                            "—".to_string()
+                        } else {
+                            format!("{active}/{}", job.edits.len())
+                        };
+                        ui.label(RichText::new(text).monospace().small()).on_hover_text(format!(
+                            "{} edit backups · {}",
+                            job.edits.len(),
+                            fmt_bytes(job.edit_backup_bytes)
+                        ));
                     });
                     row.col(|ui| {
                         ui.label(

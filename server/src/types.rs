@@ -190,6 +190,12 @@ pub struct Job {
     pub score: String,
     pub score_semitones: i32,
     pub score_octaves: i32,
+    pub edit_state: String,
+    pub edit_error: String,
+    pub edit_id: String,
+    pub edit_request: Option<ReplaceSegmentRequest>,
+    pub edits: Vec<EditRecordView>,
+    pub edit_backup_bytes: i64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -332,6 +338,31 @@ camel_struct!(RetakeRequest {
     abc_prefix: String,
 });
 
+camel_struct!(ReplaceSegmentRequest {
+    start_seconds: f64,
+    end_seconds: f64,
+    repaint_latent_crossfade_frames: Option<i32>,
+    repaint_wav_crossfade: Option<f64>,
+    regenerate_tokens: Option<bool>,
+    seed: Option<i64>,
+    steps: Option<i32>,
+    sampler: Option<String>,
+});
+
+camel_struct!(EditRecordView {
+    edit_id: String,
+    created_at: String,
+    engine: String,
+    start_seconds: f64,
+    end_seconds: f64,
+    start_frame: i32,
+    end_frame: i32,
+    feather_frames: i32,
+    wav_crossfade_seconds: f64,
+    regenerated_tokens: bool,
+    undone: bool,
+});
+
 camel_struct!(BulkCleanResponse {
     count: i32,
     freed_bytes: i64,
@@ -341,6 +372,7 @@ camel_struct!(DiskCategories {
     audio: i64,
     checkpoints: i64,
     tokens_manifests: i64,
+    edit_backups: i64,
     logs: i64,
     presets_other: i64,
 });

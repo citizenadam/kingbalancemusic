@@ -188,6 +188,27 @@ pub struct Job {
     pub score: String,
     pub score_semitones: i32,
     pub score_octaves: i32,
+    pub edit_state: String,
+    pub edit_error: String,
+    pub edit_id: String,
+    pub edits: Vec<EditRecord>,
+    pub edit_backup_bytes: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EditRecord {
+    pub edit_id: String,
+    pub created_at: String,
+    pub engine: String,
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+    pub start_frame: i32,
+    pub end_frame: i32,
+    pub feather_frames: i32,
+    pub wav_crossfade_seconds: f64,
+    pub regenerated_tokens: bool,
+    pub undone: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -378,6 +399,25 @@ pub struct RetakeRequest {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+pub struct ReplaceSegmentRequest {
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repaint_latent_crossfade_frames: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repaint_wav_crossfade: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub regenerate_tokens: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampler: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct BulkCleanResponse {
     pub count: i32,
     pub freed_bytes: i64,
@@ -389,6 +429,7 @@ pub struct DiskCategories {
     pub audio: i64,
     pub checkpoints: i64,
     pub tokens_manifests: i64,
+    pub edit_backups: i64,
     pub logs: i64,
     pub presets_other: i64,
 }
@@ -554,6 +595,8 @@ pub enum ApiEvent {
     Created(Result<Job, String>),
     Rerendered(Result<Job, String>),
     Retaken(Result<Job, String>),
+    SegmentReplaced(Result<Job, String>),
+    EditUndone(Result<Job, String>),
     Cancelled(Result<(), String>),
     SavePoint(String, Result<SavePointResponse, String>),
     Deleted(Result<(String, i64), String>),
@@ -895,6 +938,22 @@ impl Api {
 
     pub fn retake(&self, id: &str, req: &RetakeRequest) {
         self.post(&format!("/api/jobs/{id}/retake"), req, ApiEvent::Retaken);
+    }
+
+    pub fn replace_segment(&self, id: &str, req: &ReplaceSegmentRequest) {
+        self.post(
+            &format!("/api/jobs/{id}/replace-segment"),
+            req,
+            ApiEvent::SegmentReplaced,
+        );
+    }
+
+    pub fn undo_edit(&self, id: &str) {
+        self.post(
+            &format!("/api/jobs/{id}/undo-edit"),
+            &(),
+            ApiEvent::EditUndone,
+        );
     }
 
     pub fn clean_checkpoint(&self, id: &str) {

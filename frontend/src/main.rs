@@ -298,6 +298,27 @@ impl App {
                     }
                     Err(err) => self.toast = Some((false, err)),
                 },
+                ApiEvent::SegmentReplaced(res) => {
+                    match res {
+                        Ok(job) => {
+                            self.toast =
+                                Some((true, format!("Segment edit queued for {}", job.id)));
+                            self.select(job.id);
+                        }
+                        Err(err) => self.toast = Some((false, err)),
+                    }
+                    self.reset_poll();
+                }
+                ApiEvent::EditUndone(res) => {
+                    match res {
+                        Ok(job) => {
+                            self.toast = Some((true, format!("Edit undone for {}", job.id)));
+                            self.select(job.id);
+                        }
+                        Err(err) => self.toast = Some((false, err)),
+                    }
+                    self.reset_poll();
+                }
                 ApiEvent::Deleted(res) => {
                     match res {
                         Ok((id, freed)) => {
@@ -795,6 +816,7 @@ impl App {
                             ("audio + exports", d.categories.audio),
                             ("checkpoints", d.categories.checkpoints),
                             ("tokens + manifests", d.categories.tokens_manifests),
+                            ("edit backups", d.categories.edit_backups),
                             ("logs", d.categories.logs),
                             ("presets + other", d.categories.presets_other),
                         ] {
@@ -1155,6 +1177,7 @@ impl eframe::App for App {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            self.detail_view.generate_seed = self.gen.seed;
                             action = self.detail_view.show(
                                 ui,
                                 detail,
@@ -1181,6 +1204,16 @@ impl eframe::App for App {
                         DetailAction::Retake(req) => {
                             if let Some(id) = self.selected.clone() {
                                 self.api.retake(&id, &req);
+                            }
+                        }
+                        DetailAction::ReplaceSegment(req) => {
+                            if let Some(id) = self.selected.clone() {
+                                self.api.replace_segment(&id, &req);
+                            }
+                        }
+                        DetailAction::UndoEdit => {
+                            if let Some(id) = self.selected.clone() {
+                                self.api.undo_edit(&id);
                             }
                         }
                         DetailAction::Cancel => {

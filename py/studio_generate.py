@@ -41,7 +41,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser()
     p.add_argument("--model-dir", type=Path, required=True)
     p.add_argument("--output-dir", type=Path, required=True)
-    p.add_argument("--caption", required=True)
+    p.add_argument("--caption", default="")
     p.add_argument("--lyrics", default="")
     p.add_argument("--lm-seed", type=int, default=42)
     p.add_argument("--dit-seed", type=int, default=None)
@@ -71,6 +71,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cut-seconds", type=float, default=None)
     p.add_argument("--abc-prefix-file", type=Path, default=None)
     p.add_argument("--score-input", type=Path, default=None)
+    p.add_argument("--repaint-edit", action="store_true")
+    p.add_argument("--repaint-from", type=Path, default=None)
+    p.add_argument("--snap-to-beat", action="store_true")
+    p.add_argument("--start-seconds", type=float, default=None)
+    p.add_argument("--end-seconds", type=float, default=None)
+    p.add_argument("--repaint-latent-crossfade-frames", type=int, default=10)
+    p.add_argument("--repaint-wav-crossfade", type=float, default=None)
+    p.add_argument("--zero-crossing-snap", action="store_true")
+    p.add_argument("--regenerate-tokens", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--edit-id", default=None)
     return p.parse_args()
 
 
@@ -458,6 +468,21 @@ class LMWorker:
         return tokens, condition, plan_source
 
 
+def truncate_music_ids(ids: list[int], frame: int, offset: int, maximum: int) -> list[int]:
+    """Prefix of raw music ids holding exactly ``frame`` music tokens."""
+    if frame <= 0:
+        return []
+    if offset <= 0 or maximum <= 0:
+        return list(ids[:frame])
+    count = 0
+    for position, token in enumerate(ids, 1):
+        if offset <= int(token) <= maximum:
+            count += 1
+        if count == frame:
+            return list(ids[:position])
+    raise ValueError("requested frame exceeds the saved music-token prefix")
+
+
 def stream_music_stage(worker, prefix_ids, initial_ids, recipe, limit, seed, on_token, cancelled=None):
     """Single-sequence music sampling with a callback per sampled token (B=1)."""
     import torch
@@ -813,18 +838,8 @@ class StreamSession:
         self.started = time.perf_counter()
 
     def _truncate_ids(self, ids: list[int], frame: int) -> list[int]:
-        if frame <= 0:
-            return []
-        offset, maximum = self.music_id_offset, self.music_id_max
-        if offset <= 0 or maximum <= 0:
-            return list(ids[:frame])
-        count = 0
-        for position, token in enumerate(ids, 1):
-            if offset <= int(token) <= maximum:
-                count += 1
-            if count == frame:
-                return list(ids[:position])
-        raise ValueError("cut exceeds the parent's saved music-token prefix")
+        return truncate_music_ids(ids, frame, self.music_id_offset, self.music_id_max)
+
 
     def _init_fork(self, parent: dict) -> None:
         meta = parent["metadata"]
@@ -1531,6 +1546,383 @@ def run_stream_mode(args, model_dir, output_dir, song_dir, sampling, caption, ly
                 pass
 
 
+def _parent_edit_paths(parent_dir: Path) -> tuple[Path, Path, Path | None]:
+    checkpoint = next(
+        (p for p in (parent_dir / "checkpoint.npz", parent_dir / "output" / "checkpoint.npz") if p.is_file()),
+        None,
+    )
+    wav = next(
+        (
+            p
+            for p in (parent_dir / "output" / "001" / "song.wav", parent_dir / "001" / "song.wav")
+            if p.is_file()
+        ),
+        None,
+    )
+    tokens = next(
+        (
+            p
+            for p in (
+                parent_dir / "output" / "001" / "stage1_tokens.json",
+                parent_dir / "001" / "stage1_tokens.json",
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    if checkpoint is None:
+        raise FileNotFoundError(f"parent has no checkpoint: {parent_dir}")
+    if wav is None:
+        raise FileNotFoundError(f"parent has no song WAV: {parent_dir}")
+    return checkpoint, wav, tokens
+
+
+def reconcile_pending_edit(job_dir: Path) -> dict | None:
+    """Restore the undo backup if a previous edit swap was interrupted."""
+    journal = job_dir / "edit.pending.json"
+    if not journal.is_file():
+        return None
+    data = json.loads(journal.read_text(encoding="utf-8"))
+    backup = Path(data["backup"])
+    for name, target in (("checkpoint.npz", Path(data["checkpoint"])), ("song.wav", Path(data["wav"]))):
+        source = backup / name
+        if source.is_file():
+            tmp = target.with_name(target.name + f".restore.{os.getpid()}")
+            tmp.write_bytes(source.read_bytes())
+            os.replace(tmp, target)
+    for key in ("wavTmp", "checkpointTmp"):
+        Path(data[key]).unlink(missing_ok=True)
+    journal.unlink(missing_ok=True)
+    return data
+
+
+def run_repaint_edit(args, model_dir: Path, output_dir: Path, song_dir: Path, sampling: dict, caption: str, lyrics: str):
+    """In-place A-B repaint on an existing song with atomic swap and undo backup."""
+    import shutil
+
+    import numpy as np
+    import torch
+    from acemusic.backend.pytorch.audio_decoder import AceMusicFlashAudioDecoder
+    from acemusic.backend.pytorch.dit import AceMusicFlashDiT
+    from acemusic.backend.pytorch.dit_noise import seeded_noise
+    from repaint.audio_io import read_wav, write_wav24
+    from repaint.geometry import (
+        SAMPLES_PER_FRAME,
+        snap_frame,
+        snap_to_grid,
+        validate_checkpoint_geometry,
+        validate_selection,
+    )
+    from repaint.mask import soft_mask
+    from repaint.sampling import sample_repaint
+    from repaint.splice import (
+        equal_power_splice,
+        estimate_scale,
+        match_gain,
+        nearest_zero_crossing,
+        seam_metrics,
+        validate_decoded,
+    )
+
+    parent_dir = args.repaint_from.resolve()
+    if (parent_dir / "edit.pending.json").is_file():
+        raise RuntimeError("a pending edit journal exists; reconcile it before a new edit")
+    checkpoint_path, wav_path, tokens_path = _parent_edit_paths(parent_dir)
+    parent = load_checkpoint(checkpoint_path)
+    meta = dict(parent["metadata"])
+    latent = parent["latent"]
+    tokens = [int(x) for x in parent["music_tokens"]]
+    music_ids = [int(x) for x in parent["music_ids"]]
+    pcm, rate, wav_frames = read_wav(wav_path)
+    geometry = validate_checkpoint_geometry(
+        latent, wav_frames, int(meta.get("committed_samples", 0)), rate, pcm.shape[1]
+    )
+    total_frames = int(latent.shape[0])
+    if len(tokens) != total_frames:
+        raise ValueError(f"saved music tokens {len(tokens)} != latent frames {total_frames}")
+    condition = dict(meta.get("condition") or {})
+    if not condition:
+        raise ValueError("checkpoint has no stored condition")
+    start_frame = snap_frame(float(args.start_seconds))
+    end_frame = snap_frame(float(args.end_seconds))
+    snap_note = ""
+    if args.snap_to_beat:
+        bpm = float(condition.get("bpm") or 0.0)
+        meter = str(condition.get("timesignature") or "4").split("/")[0]
+        beats = float(meter or 4)
+        if bpm <= 0:
+            raise ValueError("beat snapping needs a plan BPM in the checkpoint")
+        start_frame = snap_to_grid(start_frame, bpm, beats, "bar")
+        end_frame = snap_to_grid(end_frame, bpm, beats, "bar")
+        snap_note = f" (bar-snapped at {bpm:.1f} BPM {beats:g}/4)"
+    validate_selection(start_frame, end_frame, total_frames)
+    span = end_frame - start_frame
+    edit_id = args.edit_id or time.strftime("%Y%m%d-%H%M%S")
+    seed = int(args.dit_seed if args.dit_seed is not None else args.lm_seed)
+    devices = [d.strip() for d in args.devices.split(",") if d.strip()]
+    dev = torch.device(devices[0])
+    started = time.perf_counter()
+    regenerated = False
+    new_span_tokens: list[int] = []
+    if args.regenerate_tokens:
+        lm = LMWorker(model_dir, devices, args.context)
+        try:
+            user_caption = str(meta.get("user_caption") or meta.get("caption") or caption)
+            parent_lyrics = str(meta.get("lyrics") or lyrics)
+            plan_text = str(meta.get("plan_text") or "")
+            abc_score = str(meta.get("abc") or "")
+            recipe = dict(meta.get("sampling") or sampling)
+            offset = int(meta.get("music_id_offset") or lm.worker.first_music_id)
+            maximum = int(meta.get("music_id_max") or lm.worker.last_music_id)
+            ids_at_start = truncate_music_ids(music_ids, start_frame, offset, maximum)
+            _, chat = lm._chat(user_caption, parent_lyrics, bool(abc_score))
+            prefix_text = (
+                chat + plan_text + "\n<abc>\n" + abc_score + "\n\n"
+                if abc_score
+                else chat + plan_text + "\n\n"
+            )
+            prefix_ids = lm.worker._encode(prefix_text)
+            generated: list[int] = []
+
+            def on_token(vocab_id: int) -> None:
+                generated.append(int(vocab_id))
+
+            limit = len(ids_at_start) + span
+            with torch.inference_mode(), lm.worker.lock, torch.cuda.device(lm.worker.device):
+                _, reason, _stop = stream_music_stage(
+                    lm.worker,
+                    prefix_ids,
+                    ids_at_start,
+                    recipe["music"],
+                    limit,
+                    int(args.lm_seed) + 1,
+                    on_token,
+                    cancelled=_CANCELLED.is_set,
+                )
+            if len(generated) < span:
+                raise RuntimeError(f"LM regeneration stopped early ({reason}, {len(generated)}/{span} tokens)")
+            new_ids = generated[:span]
+            first_music = int(lm.worker.first_music_id)
+            last_music = int(lm.worker.last_music_id)
+            if not all(first_music <= t <= last_music for t in new_ids):
+                raise ValueError("LM regeneration produced a non-music token")
+            new_span_tokens = [t - first_music for t in new_ids]
+            ids_after = music_ids[len(truncate_music_ids(music_ids, end_frame, offset, maximum)):]
+            music_ids = ids_at_start + new_ids + ids_after
+            tokens = tokens[:start_frame] + new_span_tokens + tokens[end_frame:]
+            if len(tokens) != total_frames:
+                raise ValueError("token splice changed the song length")
+            regenerated = True
+            print(f"[ACE-Edit] regenerated {span} music tokens for the selection", flush=True)
+        finally:
+            lm.close()
+
+    print(
+        f"[ACE-Edit] job={parent_dir.name} selection={start_frame}-{end_frame} frames "
+        f"({start_frame / 25.0:.2f}-{end_frame / 25.0:.2f}s) feather={args.repaint_latent_crossfade_frames} "
+        f"fade={args.repaint_wav_crossfade if args.repaint_wav_crossfade is not None else 'auto'}s "
+        f"steps={args.dit_steps} sampler={args.dit_sampler}{snap_note}",
+        flush=True,
+    )
+    with torch.cuda.device(dev):
+        dit = AceMusicFlashDiT(model_dir / "dit", dev)
+        decoder = AceMusicFlashAudioDecoder(model_dir / "decoder", dev)
+    if args.dit_shift is not None:
+        dit.settings["shift"] = float(args.dit_shift)
+    try:
+        hard = np.zeros(total_frames, dtype=bool)
+        hard[start_frame:end_frame] = True
+        soft = soft_mask(total_frames, start_frame, end_frame, args.repaint_latent_crossfade_frames)
+        noise = seeded_noise(total_frames, seed).float().cpu().numpy()
+        with torch.cuda.device(dev):
+            torch.cuda.reset_peak_memory_stats(dev)
+            result = sample_repaint(
+                dit,
+                condition,
+                tokens,
+                latent,
+                soft,
+                noise,
+                args.dit_steps,
+                args.dit_sampler,
+                hard_mask=hard,
+                cancel=_CANCELLED.is_set,
+            )
+            if _CANCELLED.is_set():
+                raise InterruptedError("repaint cancelled")
+            final_latent = result["latent"]
+            with torch.no_grad():
+                decoded = decoder.decode(torch.as_tensor(final_latent, device=dev)).float().cpu().numpy()
+            peak_mb = int(torch.cuda.max_memory_allocated(dev) // (1024 * 1024))
+        if decoded.shape != (wav_frames, 2):
+            raise ValueError(f"decoder returned {decoded.shape}, expected {(wav_frames, 2)}")
+        if not np.isfinite(decoded).all() or not np.isfinite(final_latent).all():
+            raise ValueError("edit produced non-finite audio or latents")
+
+        a_samples = start_frame * SAMPLES_PER_FRAME
+        b_samples = end_frame * SAMPLES_PER_FRAME
+        if args.zero_crossing_snap:
+            snapped_a = nearest_zero_crossing(pcm, a_samples, a_samples, b_samples)
+            snapped_b = nearest_zero_crossing(pcm, b_samples, snapped_a + 1, b_samples)
+            print(
+                f"[ACE-Edit] zero-crossing snap A {a_samples}->{snapped_a} B {b_samples}->{snapped_b}",
+                flush=True,
+            )
+            a_samples, b_samples = snapped_a, snapped_b
+        keep = np.ones(wav_frames, dtype=bool)
+        keep[max(0, a_samples - SAMPLES_PER_FRAME) : min(wav_frames, b_samples + SAMPLES_PER_FRAME)] = False
+        scale = estimate_scale(decoded, pcm, keep)
+        generated = (decoded.astype(np.float64) * scale["leastSquares"]).astype(np.float32)
+        fade_seconds = args.repaint_wav_crossfade
+        if fade_seconds is None:
+            region = pcm[a_samples:b_samples]
+            onset = np.abs(np.diff(region, axis=0)).max(axis=1) if len(region) > 1 else np.zeros(1)
+            transient = float(np.percentile(onset, 99)) > 5.0 * max(float(np.median(onset)), 1e-6)
+            fade_seconds = 0.015 if transient else 0.04
+            print(
+                f"[ACE-Edit] context fade {fade_seconds:.3f}s ({'transient' if transient else 'sustained'} selection)",
+                flush=True,
+            )
+        fade_samples = round(float(fade_seconds) * SAMPLE_RATE)
+        warnings: list[str] = []
+        if fade_samples > 0:
+            adjacent = np.abs(np.diff(pcm, axis=0)).max(axis=1).astype(np.float64)
+            for edge in (a_samples, b_samples):
+                local = float(adjacent[max(0, edge - fade_samples) : min(len(adjacent), edge + fade_samples)].max())
+                wider = adjacent[max(0, edge - SAMPLE_RATE // 2) : min(len(adjacent), edge + SAMPLE_RATE // 2)]
+                baseline = float(np.median(wider)) if wider.size else 0.0
+                if baseline > 0 and local > 5.0 * baseline and fade_seconds > 0.03:
+                    warnings.append(
+                        f"long crossfade ({fade_seconds:.3f}s) over a sharp transient at {edge / SAMPLE_RATE:.2f}s"
+                    )
+        for warning in warnings:
+            print(f"[ACE-Warn] {warning}", flush=True)
+        gain = match_gain(pcm, generated, a_samples, b_samples, fade_samples)
+        spliced = equal_power_splice(
+            pcm, generated, a_samples, b_samples, float(fade_seconds), gain
+        )
+        seam = seam_metrics(pcm, spliced, a_samples, b_samples)
+        if len(spliced) != wav_frames or not np.isfinite(spliced).all():
+            raise ValueError("spliced edit is invalid")
+
+        undo_dir = parent_dir / "undo" / edit_id
+        if undo_dir.exists():
+            raise FileExistsError(f"undo backup already exists: {undo_dir}")
+        undo_dir.mkdir(parents=True)
+        shutil.copy2(wav_path, undo_dir / "song.wav")
+        shutil.copy2(checkpoint_path, undo_dir / "checkpoint.npz")
+        record = {
+            "editId": edit_id,
+            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "engine": "flash-native-repaint",
+            "startSeconds": start_frame / 25.0,
+            "endSeconds": end_frame / 25.0,
+            "startFrame": start_frame,
+            "endFrame": end_frame,
+            "featherFrames": int(args.repaint_latent_crossfade_frames),
+            "wavCrossfadeSeconds": float(fade_seconds),
+            "zeroCrossingSnap": bool(args.zero_crossing_snap),
+            "seed": seed,
+            "steps": int(args.dit_steps),
+            "sampler": args.dit_sampler,
+            "regeneratedTokens": regenerated,
+            "newTokens": len(new_span_tokens),
+            "scale": scale,
+            "gain": gain,
+            "seam": seam,
+            "warnings": warnings,
+            "gpuMemPeakMb": peak_mb,
+            "seconds": round(time.perf_counter() - started, 2),
+            "geometry": geometry,
+        }
+        (undo_dir / "edit.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+        meta_out = dict(meta)
+        meta_out.update(
+            {
+                "committed_samples": total_frames * SAMPLES_PER_FRAME,
+                "latent_frames": total_frames,
+                "pcm_scale": float(scale["leastSquares"]),
+                "wav_gain": 1.0,
+                "repaint_edits": list(meta.get("repaint_edits") or []) + [
+                    {k: record[k] for k in ("editId", "createdAt", "startFrame", "endFrame", "featherFrames", "wavCrossfadeSeconds", "engine", "regeneratedTokens")}
+                ],
+            }
+        )
+        meta_out.pop("cancelled_save", None)
+        tmp_wav = parent_dir / f"song.edit.{os.getpid()}.wav"
+        tmp_cp = parent_dir / f"checkpoint.edit.{os.getpid()}.npz"
+        write_wav24(tmp_wav, spliced)
+        save_checkpoint(tmp_cp, meta_out, final_latent, np.empty((0, 2), np.float32), music_ids, tokens)
+
+        back_wav, back_rate, back_frames = read_wav(tmp_wav)
+        if back_rate != rate or back_frames != wav_frames:
+            tmp_wav.unlink(missing_ok=True)
+            tmp_cp.unlink(missing_ok=True)
+            raise ValueError("edited WAV changed length or rate")
+        outside = np.ones(wav_frames, dtype=bool)
+        outside[a_samples:b_samples] = False
+        if not np.array_equal(back_wav[outside], pcm[outside]):
+            tmp_wav.unlink(missing_ok=True)
+            tmp_cp.unlink(missing_ok=True)
+            raise ValueError("edited WAV changed samples outside the selection")
+        check = load_checkpoint(tmp_cp)
+        if check["latent"].shape != (total_frames, 128):
+            tmp_wav.unlink(missing_ok=True)
+            tmp_cp.unlink(missing_ok=True)
+            raise ValueError("edited checkpoint has the wrong latent shape")
+
+        journal = parent_dir / "edit.pending.json"
+        journal.write_text(
+            json.dumps(
+                {
+                    "editId": edit_id,
+                    "backup": str(undo_dir),
+                    "wav": str(wav_path),
+                    "checkpoint": str(checkpoint_path),
+                    "wavTmp": str(tmp_wav),
+                    "checkpointTmp": str(tmp_cp),
+                    "createdAt": record["createdAt"],
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        for path in (tmp_wav, tmp_cp, journal):
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        os.replace(tmp_cp, checkpoint_path)
+        os.replace(tmp_wav, wav_path)
+        journal.unlink(missing_ok=True)
+
+        history_path = parent_dir / "edits.json"
+        history = json.loads(history_path.read_text(encoding="utf-8")) if history_path.is_file() else []
+        history.append({**record, "undone": False})
+        history_tmp = history_path.with_name(history_path.name + f".tmp.{os.getpid()}")
+        history_tmp.write_text(json.dumps(history, indent=2) + "\n", encoding="utf-8")
+        os.replace(history_tmp, history_path)
+
+        if tokens_path is not None:
+            cached = json.loads(tokens_path.read_text(encoding="utf-8"))
+            cached["music_tokens"] = tokens
+            cached["music_ids"] = music_ids
+            cached["repaint_edits"] = list(cached.get("repaint_edits") or []) + [edit_id]
+            tokens_tmp = tokens_path.with_name(tokens_path.name + f".tmp.{os.getpid()}")
+            tokens_tmp.write_text(json.dumps(cached, ensure_ascii=False), encoding="utf-8")
+            os.replace(tokens_tmp, tokens_path)
+
+        print("[ACE-Edit] " + json.dumps(record), flush=True)
+        print(f"[ACE-Edit] committed edit {edit_id} on {parent_dir.name}", flush=True)
+        return record
+    finally:
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
 def main() -> None:
     args = parse_args()
     sampling = validate_sampling(args.sampling_json)
@@ -1569,11 +1961,32 @@ def main() -> None:
             raise FileNotFoundError(f"missing {label}/config.json in {model_dir}")
     dit_seed = args.lm_seed if args.dit_seed is None else int(args.dit_seed)
     caption, lyrics, _ = prepare_prompt(args.caption, args.lyrics)
-    if not caption:
+    if args.repaint_from is None and not caption:
         raise ValueError("caption is required")
     t0 = time.perf_counter()
     song_dir = output_dir / "001"
     song_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.repaint_edit and args.repaint_from is None:
+        raise ValueError("--repaint-edit requires --repaint-from")
+    if args.repaint_from is not None:
+        try:
+            signal.signal(signal.SIGTERM, _request_cancel)
+            signal.signal(signal.SIGINT, _request_cancel)
+        except Exception:
+            pass
+        if args.start_seconds is None or args.end_seconds is None:
+            raise ValueError("repaint edit requires --start-seconds and --end-seconds")
+        if not (math.isfinite(args.start_seconds) and math.isfinite(args.end_seconds)):
+            raise ValueError("repaint selection must be finite")
+        if args.end_seconds <= args.start_seconds:
+            raise ValueError("repaint end must be after start")
+        if args.repaint_wav_crossfade is not None and not 0.0 <= args.repaint_wav_crossfade <= 0.5:
+            raise ValueError("repaint wav crossfade must be between 0 and 0.5 seconds")
+        if not 0 <= args.repaint_latent_crossfade_frames <= 100:
+            raise ValueError("repaint latent crossfade frames must be between 0 and 100")
+        run_repaint_edit(args, model_dir, output_dir, song_dir, sampling, caption, lyrics)
+        return
 
     if args.stream and not args.plan_only:
         try:

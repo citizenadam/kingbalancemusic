@@ -347,6 +347,31 @@ async fn handle_retake(
     }
 }
 
+async fn handle_replace_segment(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let req: ReplaceSegmentRequest = match decode_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match state.mgr.replace_segment(&id, req) {
+        Ok(job) => json_ok(job),
+        Err(err) => json_err(StatusCode::BAD_REQUEST, &err),
+    }
+}
+
+async fn handle_undo_edit(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.mgr.undo_edit(&id) {
+        Ok(job) => json_ok(job),
+        Err(err) => json_err(StatusCode::BAD_REQUEST, &err),
+    }
+}
+
 async fn handle_clean_checkpoint(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -818,6 +843,11 @@ async fn main() {
         .route("/api/jobs/{id}/save-point", post(handle_save_point))
         .route("/api/jobs/{id}/rerender", post(handle_rerender))
         .route("/api/jobs/{id}/retake", post(handle_retake))
+        .route(
+            "/api/jobs/{id}/replace-segment",
+            post(handle_replace_segment),
+        )
+        .route("/api/jobs/{id}/undo-edit", post(handle_undo_edit))
         .route("/api/jobs/{id}/checkpoint", delete(handle_clean_checkpoint))
         .route("/api/checkpoints/clean", post(handle_clean_all_checkpoints))
         .route("/api/disk", get(handle_disk))

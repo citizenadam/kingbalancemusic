@@ -620,7 +620,11 @@ impl Manager {
                         st.jobs.get(&id).cloned()
                     };
                     if let Some(job) = job {
-                        Arc::clone(&mgr).run_job(job).await;
+                        if job.edit_state == "queued" {
+                            Arc::clone(&mgr).run_edit(job).await;
+                        } else {
+                            Arc::clone(&mgr).run_job(job).await;
+                        }
                     }
                 }
             }
@@ -639,6 +643,7 @@ impl Manager {
         };
         let mut st = self.state.lock().unwrap();
         for entry in entries.flatten() {
+            self.reconcile_pending_edit(&entry.path());
             let path = entry.path().join("job.json");
             let Ok(raw) = fs::read(&path) else { continue };
             let Ok(mut job) = serde_json::from_slice::<Job>(&raw) else {
@@ -663,6 +668,12 @@ impl Manager {
                 job.finished_at = now_rfc3339();
                 let _ = self.write_job_file(&job);
             }
+            if job.edit_state == "queued" || job.edit_state == "running" {
+                job.edit_state = "failed".into();
+                job.edit_error = "interrupted by server restart".into();
+                job.edit_request = None;
+                let _ = self.write_job_file(&job);
+            }
             if job.model_path.is_empty() {
                 job.model_path = self.default_model.to_string_lossy().into_owned();
             }
@@ -679,7 +690,7 @@ impl Manager {
             {
                 job.checkpoint_interval_seconds = 5.0;
             }
-            self.refresh_artifacts(&mut job);
+            self.apply_edit_artifacts(&mut job);
             st.jobs.insert(job.id.clone(), job);
         }
     }
@@ -1659,6 +1670,482 @@ impl Manager {
         Ok(snapshot)
     }
 
+    // ---------- In-place segment edits ----------
+
+    fn edits_path(&self, id: &str) -> PathBuf {
+        self.job_dir(id).join("edits.json")
+    }
+
+    fn undo_root(&self, id: &str) -> PathBuf {
+        self.job_dir(id).join("undo")
+    }
+
+    fn load_edit_history(&self, id: &str) -> Vec<EditRecordView> {
+        let Ok(raw) = fs::read(self.edits_path(id)) else {
+            return Vec::new();
+        };
+        let items: Vec<serde_json::Value> = serde_json::from_slice(&raw).unwrap_or_default();
+        items
+            .iter()
+            .filter_map(|v| {
+                Some(EditRecordView {
+                    edit_id: v.get("editId")?.as_str()?.to_string(),
+                    created_at: v
+                        .get("createdAt")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    engine: v
+                        .get("engine")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    start_seconds: v
+                        .get("startSeconds")
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(0.0),
+                    end_seconds: v.get("endSeconds").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    start_frame: v.get("startFrame").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+                    end_frame: v.get("endFrame").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+                    feather_frames: v.get("featherFrames").and_then(|x| x.as_i64()).unwrap_or(0)
+                        as i32,
+                    wav_crossfade_seconds: v
+                        .get("wavCrossfadeSeconds")
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(0.0),
+                    regenerated_tokens: v
+                        .get("regeneratedTokens")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false),
+                    undone: v.get("undone").and_then(|x| x.as_bool()).unwrap_or(false),
+                })
+            })
+            .collect()
+    }
+
+    fn apply_edit_artifacts(&self, job: &mut Job) {
+        self.refresh_artifacts(job);
+        job.edits = self.load_edit_history(&job.id);
+        job.edit_backup_bytes = dir_size(&self.undo_root(&job.id));
+        let wav = self.output_dir(&job.id).join("001").join("song.wav");
+        if let Ok(info) = crate::media::read_wav_header(&wav) {
+            let secs = info.frames as f64 / f64::from(info.sample_rate);
+            if secs > 0.0 {
+                job.duration_seconds = secs;
+                job.committed_seconds = secs;
+                job.stream_buffer_seconds = secs;
+            }
+        }
+        if let Ok(raw) = fs::read(
+            self.output_dir(&job.id)
+                .join("001")
+                .join("stage1_tokens.json"),
+        ) {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                if let Some(arr) = v.get("music_tokens").and_then(|a| a.as_array()) {
+                    job.music_tokens = arr.len() as i32;
+                }
+            }
+        }
+    }
+
+    fn reconcile_pending_edit(&self, job_dir: &Path) {
+        let journal = job_dir.join("edit.pending.json");
+        let Ok(raw) = fs::read(&journal) else {
+            return;
+        };
+        let Ok(data) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            return;
+        };
+        let backup = data.get("backup").and_then(|v| v.as_str()).unwrap_or("");
+        let targets = [
+            (
+                "checkpoint.npz",
+                data.get("checkpoint").and_then(|v| v.as_str()),
+            ),
+            ("song.wav", data.get("wav").and_then(|v| v.as_str())),
+        ];
+        for (name, target) in targets {
+            let (Some(target), false) = (target, backup.is_empty()) else {
+                continue;
+            };
+            let source = Path::new(backup).join(name);
+            if source.is_file() {
+                let target = Path::new(target);
+                let tmp = target.with_extension(format!("{name}.restore"));
+                if fs::copy(&source, &tmp).is_ok() {
+                    let _ = fs::rename(&tmp, target);
+                }
+            }
+        }
+        for key in ["wavTmp", "checkpointTmp"] {
+            if let Some(path) = data.get(key).and_then(|v| v.as_str()) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        let _ = fs::remove_file(&journal);
+    }
+
+    pub fn replace_segment(&self, id: &str, req: ReplaceSegmentRequest) -> Result<Job, String> {
+        if !req.start_seconds.is_finite() || !req.end_seconds.is_finite() {
+            return Err("selection must be finite".into());
+        }
+        if req.start_seconds < 0.0 || req.end_seconds <= req.start_seconds {
+            return Err("endSeconds must be after startSeconds".into());
+        }
+        let fade = req.repaint_wav_crossfade.unwrap_or(0.02);
+        if !fade.is_finite() || !(0.0..=0.5).contains(&fade) {
+            return Err("repaintWavCrossfade must be between 0 and 0.5 seconds".into());
+        }
+        let feather = req.repaint_latent_crossfade_frames.unwrap_or(10);
+        if !(0..=100).contains(&feather) {
+            return Err("repaintLatentCrossfadeFrames must be between 0 and 100".into());
+        }
+        if let Some(steps) = req.steps {
+            if !(1..=100).contains(&steps) {
+                return Err("steps must be between 1 and 100".into());
+            }
+        }
+        if let Some(sampler) = &req.sampler {
+            if !["euler", "midpoint", "ab3"].contains(&sampler.as_str()) {
+                return Err("sampler must be euler, midpoint or ab3".into());
+            }
+        }
+        let mut st = self.state.lock().unwrap();
+        let job = st.jobs.get(id).ok_or("job not found")?.clone();
+        if job.state == STATE_QUEUED || job.state == STATE_RUNNING {
+            return Err("wait for the job to finish before editing it".into());
+        }
+        if !job.edit_state.is_empty() {
+            return Err("an edit is already queued or running for this job".into());
+        }
+        if !job.has_checkpoint {
+            return Err("job has no checkpoint to edit".into());
+        }
+        if !job.has_audio {
+            return Err("job has no audio to edit".into());
+        }
+        let duration = if job.committed_seconds > 0.0 {
+            job.committed_seconds
+        } else {
+            job.duration_seconds
+        };
+        if duration > 0.0 && req.end_seconds > duration + 0.04 {
+            return Err("selection lies past the song's audio".into());
+        }
+        let mut updated = job;
+        updated.edit_state = "queued".into();
+        updated.edit_error.clear();
+        updated.edit_request = Some(req);
+        st.jobs.insert(id.to_string(), updated.clone());
+        st.queue.push_back(id.to_string());
+        self.persist(&updated);
+        drop(st);
+        self.signal();
+        Ok(updated)
+    }
+
+    pub fn undo_edit(&self, id: &str) -> Result<Job, String> {
+        let mut st = self.state.lock().unwrap();
+        let job = st.jobs.get(id).ok_or("job not found")?.clone();
+        if job.state == STATE_QUEUED || job.state == STATE_RUNNING || !job.edit_state.is_empty() {
+            return Err("wait for the running work to finish before undoing".into());
+        }
+        let history_path = self.edits_path(id);
+        let raw = fs::read(&history_path).map_err(|_| "job has no edit history".to_string())?;
+        let mut history: Vec<serde_json::Value> =
+            serde_json::from_slice(&raw).map_err(|e| format!("edit history unreadable: {e}"))?;
+        let index = history
+            .iter()
+            .rposition(|v| v.get("undone").and_then(|x| x.as_bool()) != Some(true))
+            .ok_or("no edit left to undo")?;
+        let record = history[index].clone();
+        let edit_id = record
+            .get("editId")
+            .and_then(|x| x.as_str())
+            .ok_or("edit record has no id")?
+            .to_string();
+        let backup = self.undo_root(id).join(&edit_id);
+        let backup_wav = backup.join("song.wav");
+        let backup_cp = backup.join("checkpoint.npz");
+        if !backup_wav.is_file() || !backup_cp.is_file() {
+            return Err("undo backup is incomplete".into());
+        }
+        let info = crate::media::read_wav_header(&backup_wav)
+            .map_err(|e| format!("undo backup WAV invalid: {e}"))?;
+        if info.sample_rate != 48_000 || info.channels != 2 || info.frames == 0 {
+            return Err("undo backup WAV has the wrong format".into());
+        }
+        let wav = self.output_dir(id).join("001").join("song.wav");
+        let cp = self.checkpoint_path(id);
+        let tmp_wav = wav.with_extension("wav.undo.tmp");
+        let tmp_cp = cp.with_extension("npz.undo.tmp");
+        fs::copy(&backup_wav, &tmp_wav).map_err(|e| e.to_string())?;
+        fs::copy(&backup_cp, &tmp_cp).map_err(|e| e.to_string())?;
+        if crate::media::read_wav_header(&tmp_wav).is_err() {
+            let _ = fs::remove_file(&tmp_wav);
+            let _ = fs::remove_file(&tmp_cp);
+            return Err("staged undo WAV is invalid".into());
+        }
+        fs::rename(&tmp_cp, &cp).map_err(|e| e.to_string())?;
+        fs::rename(&tmp_wav, &wav).map_err(|e| e.to_string())?;
+        history[index]["undone"] = serde_json::json!(true);
+        let tmp_h = history_path.with_extension("json.tmp");
+        fs::write(
+            &tmp_h,
+            serde_json::to_vec_pretty(&history).unwrap_or_default(),
+        )
+        .map_err(|e| e.to_string())?;
+        fs::rename(&tmp_h, &history_path).map_err(|e| e.to_string())?;
+        let mut updated = job;
+        self.apply_edit_artifacts(&mut updated);
+        st.jobs.insert(id.to_string(), updated.clone());
+        self.persist(&updated);
+        self.invalidate_disk_cache();
+        drop(st);
+        Ok(updated)
+    }
+
+    async fn run_edit(self: Arc<Self>, job: Job) {
+        let Some(req) = job.edit_request.clone() else {
+            return;
+        };
+        let edit_id = format!("edit-{}", Utc::now().format("%Y%m%d-%H%M%S"));
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(cur) = st.jobs.get_mut(&job.id) {
+                cur.edit_state = "running".into();
+                cur.edit_error.clear();
+                cur.edit_id = edit_id.clone();
+                let j = cur.clone();
+                self.persist(&j);
+            }
+        }
+        let log_path = self.job_dir(&job.id).join("edit.log");
+        let log_file = match fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+        {
+            Ok(f) => f,
+            Err(err) => {
+                self.finish_edit_error(&job.id, &format!("cannot create edit log: {err}"));
+                self.signal();
+                return;
+            }
+        };
+        let mut args: Vec<String> = vec![
+            self.script.to_string_lossy().into_owned(),
+            "--model-dir".into(),
+            job.model_path.clone(),
+            "--output-dir".into(),
+            self.output_dir(&job.id).to_string_lossy().into_owned(),
+            "--devices".into(),
+            self.devices.clone(),
+            "--repaint-from".into(),
+            self.job_dir(&job.id).to_string_lossy().into_owned(),
+            "--start-seconds".into(),
+            fmt_float(req.start_seconds),
+            "--end-seconds".into(),
+            fmt_float(req.end_seconds),
+            "--repaint-latent-crossfade-frames".into(),
+            req.repaint_latent_crossfade_frames
+                .unwrap_or(10)
+                .to_string(),
+            "--repaint-wav-crossfade".into(),
+            fmt_float(req.repaint_wav_crossfade.unwrap_or(0.02)),
+            "--dit-steps".into(),
+            req.steps.unwrap_or(job.dit_steps).to_string(),
+            "--dit-sampler".into(),
+            req.sampler
+                .clone()
+                .unwrap_or_else(|| job.dit_sampler.clone()),
+            "--context".into(),
+            job.context.to_string(),
+            "--edit-id".into(),
+            edit_id.clone(),
+            if req.regenerate_tokens.unwrap_or(true) {
+                "--regenerate-tokens".into()
+            } else {
+                "--no-regenerate-tokens".into()
+            },
+        ];
+        let seed = req.seed.unwrap_or(job.seed);
+        args.extend(["--lm-seed".into(), seed.to_string()]);
+        let mut cmd = TokioCommand::new(&self.python);
+        cmd.args(&args);
+        cmd.current_dir(&self.cwd);
+        cmd.env("PYTHONUNBUFFERED", "1");
+        cmd.env("TRITON_DEFAULT_FP_FUSION", "1");
+        match job.precision.as_str() {
+            "fp32" => {
+                cmd.env("ACEMUSIC_DECODER_HALF", "0");
+            }
+            "fp16" => {
+                cmd.env("ACEMUSIC_DECODER_HALF", "1");
+            }
+            _ => {}
+        }
+        match job.offload_mode.as_str() {
+            "low-vram" => {
+                cmd.env("ACEMUSIC_LOW_VRAM", "1");
+            }
+            "resident" => {
+                cmd.env("ACEMUSIC_LOW_VRAM", "0");
+            }
+            _ => {}
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                drop(log_file);
+                self.finish_edit_error(&job.id, &format!("failed to start edit: {err}"));
+                self.signal();
+                return;
+            }
+        };
+        let pid = child.id().map(|p| p as i32);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.active = Some(ActiveRun {
+                job_id: job.id.clone(),
+                pid,
+                ..Default::default()
+            });
+        }
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let sink = Arc::new(tokio::sync::Mutex::new((log_file, Vec::<String>::new())));
+        let mut tasks = Vec::new();
+        if let Some(out) = stdout {
+            tasks.push(tokio::spawn(consume_lines(
+                self.clone(),
+                sink.clone(),
+                job.id.clone(),
+                out,
+            )));
+        }
+        if let Some(err) = stderr {
+            tasks.push(tokio::spawn(consume_lines(
+                self.clone(),
+                sink.clone(),
+                job.id.clone(),
+                err,
+            )));
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+        let wait_status = child.wait().await;
+        drop(sink);
+        let active_run = {
+            let mut st = self.state.lock().unwrap();
+            st.active.take()
+        };
+        let cancelled = active_run
+            .as_ref()
+            .map(|a| a.cancel_requested)
+            .unwrap_or(false);
+        if cancelled {
+            let _ = fs::remove_dir_all(self.undo_root(&job.id).join(&edit_id));
+            if let Ok(entries) = fs::read_dir(self.job_dir(&job.id)) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("song.edit.") || name.starts_with("checkpoint.edit.") {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+            let mut st = self.state.lock().unwrap();
+            if let Some(cur) = st.jobs.get_mut(&job.id) {
+                cur.edit_state.clear();
+                cur.edit_request = None;
+                cur.edit_error = "cancelled".into();
+                let j = cur.clone();
+                self.persist(&j);
+            }
+            drop(st);
+            self.signal();
+            return;
+        }
+        match wait_status {
+            Ok(status) if status.success() => {
+                let snapshot = {
+                    let st = self.state.lock().unwrap();
+                    st.jobs.get(&job.id).cloned().unwrap_or_default()
+                };
+                let mut updated = snapshot;
+                updated.edit_state.clear();
+                updated.edit_request = None;
+                updated.edit_error.clear();
+                self.apply_edit_artifacts(&mut updated);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.jobs.insert(job.id.clone(), updated.clone());
+                }
+                self.persist(&updated);
+                self.invalidate_disk_cache();
+            }
+            Ok(status) => {
+                let msg = {
+                    let st = self.state.lock().unwrap();
+                    let lines = st
+                        .active
+                        .as_ref()
+                        .map(|a| a.last_lines.clone())
+                        .unwrap_or_default();
+                    let msg = last_meaningful_line(&lines);
+                    if msg.is_empty() {
+                        match status.code() {
+                            Some(code) => format!("edit exit status {code}"),
+                            None => status.to_string(),
+                        }
+                    } else {
+                        msg
+                    }
+                };
+                self.finish_edit_error(&job.id, &msg);
+            }
+            Err(err) => self.finish_edit_error(&job.id, &err.to_string()),
+        }
+        self.signal();
+    }
+
+    fn finish_edit_error(&self, id: &str, message: &str) {
+        let edit_id = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(job) = st.jobs.get_mut(id) {
+                job.edit_state.clear();
+                job.edit_request = None;
+                job.edit_error = message.to_string();
+                let edit_id = job.edit_id.clone();
+                let j = job.clone();
+                self.persist(&j);
+                edit_id
+            } else {
+                String::new()
+            }
+        };
+        // A pending journal means the swap may be half done: leave the backup for reconciliation.
+        if !self.job_dir(id).join("edit.pending.json").is_file() {
+            if !edit_id.is_empty() {
+                let _ = fs::remove_dir_all(self.undo_root(id).join(edit_id));
+            }
+            if let Ok(entries) = fs::read_dir(self.job_dir(id)) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("song.edit.") || name.starts_with("checkpoint.edit.") {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+
     // ---------- Checkpoints, clean and disk ----------
 
     pub fn clean_checkpoint(&self, id: &str) -> Result<i64, String> {
@@ -1666,18 +2153,28 @@ impl Manager {
             let st = self.state.lock().unwrap();
             st.jobs.get(id).cloned().ok_or("job not found")?
         };
-        if job.state == STATE_QUEUED || job.state == STATE_RUNNING {
-            return Err("cannot clean a queued or running job's checkpoint".into());
+        if job.state == STATE_QUEUED || job.state == STATE_RUNNING || !job.edit_state.is_empty() {
+            return Err("cannot clean a queued, running or editing job's checkpoint".into());
         }
         let path = self.checkpoint_path(id);
         if !file_exists(&path) {
             return Err("job has no checkpoint".into());
         }
-        let freed = fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
+        let mut freed = fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
         fs::remove_file(&path).map_err(|e| e.to_string())?;
+        let undo = self.undo_root(id);
+        if undo.is_dir() {
+            freed += dir_size(&undo);
+            fs::remove_dir_all(&undo).map_err(|e| e.to_string())?;
+        }
+        let _ = fs::remove_file(self.edits_path(id));
         let mut updated = job;
         updated.has_checkpoint = false;
         updated.checkpoint_bytes = 0;
+        updated.edit_backup_bytes = 0;
+        updated.edits.clear();
+        updated.edit_state.clear();
+        updated.edit_request = None;
         updated.dir_bytes = dir_size(&self.job_dir(id));
         self.invalidate_disk_cache();
         {
@@ -1760,8 +2257,8 @@ impl Manager {
         let jobs_root = self.runs_dir.join("jobs");
         let mut runs_bytes = 0i64;
         fn walk_dir(root: &Path, target: &mut DiskCategories, runs_total: &mut i64) {
-            let mut stack = vec![root.to_path_buf()];
-            while let Some(dir) = stack.pop() {
+            let mut stack = vec![(root.to_path_buf(), false)];
+            while let Some((dir, in_undo)) = stack.pop() {
                 let Ok(entries) = fs::read_dir(&dir) else {
                     continue;
                 };
@@ -1769,12 +2266,18 @@ impl Manager {
                     let path = entry.path();
                     let Ok(ft) = entry.file_type() else { continue };
                     if ft.is_dir() {
-                        stack.push(path);
+                        let is_undo =
+                            in_undo || path.file_name().and_then(|n| n.to_str()) == Some("undo");
+                        stack.push((path, is_undo));
                         continue;
                     }
                     let Ok(md) = entry.metadata() else { continue };
                     let len = md.len() as i64;
                     *runs_total += len;
+                    if in_undo {
+                        target.edit_backups += len;
+                        continue;
+                    }
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
                     match name {
@@ -1909,8 +2412,9 @@ impl Manager {
             let Some(job) = st.jobs.get(id) else {
                 return Err("job not found".into());
             };
-            if job.state == STATE_QUEUED || job.state == STATE_RUNNING {
-                return Err("cancel the job before deleting it".into());
+            if job.state == STATE_QUEUED || job.state == STATE_RUNNING || !job.edit_state.is_empty()
+            {
+                return Err("cancel the job or its edit before deleting it".into());
             }
             st.jobs.remove(id);
         }
@@ -2031,7 +2535,23 @@ impl Manager {
             let Some(job) = st.jobs.get(id) else {
                 return Err("job not found".into());
             };
-            if job.state == STATE_QUEUED {
+            let (job_state, edit_running, edit_queued) = (
+                job.state.clone(),
+                job.edit_state == "running",
+                job.edit_state == "queued",
+            );
+            if edit_queued {
+                st.queue.retain(|q| q != id);
+                if let Some(job) = st.jobs.get_mut(id) {
+                    job.edit_state.clear();
+                    job.edit_request = None;
+                    job.edit_error = "cancelled".into();
+                    let j = job.clone();
+                    self.persist(&j);
+                }
+                return Ok(());
+            }
+            if job_state == STATE_QUEUED {
                 st.queue.retain(|q| q != id);
                 if let Some(job) = st.jobs.get_mut(id) {
                     job.state = STATE_CANCELLED.into();
@@ -2045,7 +2565,7 @@ impl Manager {
                 }
                 return Ok(());
             }
-            if job.state == STATE_RUNNING {
+            if job_state == STATE_RUNNING {
                 if let Some(run) = st.active.as_mut() {
                     if run.job_id == id {
                         run.cancel_requested = true;
@@ -2054,6 +2574,15 @@ impl Manager {
                         } else if let Some(s) = save_samples {
                             run.cancel_save_at = Some(s);
                         }
+                        kill_pid = run.pid;
+                    }
+                }
+            }
+            if edit_running {
+                if let Some(run) = st.active.as_mut() {
+                    if run.job_id == id {
+                        run.cancel_requested = true;
+                        run.cancel_discard = true;
                         kill_pid = run.pid;
                     }
                 }
@@ -3099,6 +3628,178 @@ la la"
         job.has_checkpoint = true;
         job.checkpoint_bytes = 128;
         job
+    }
+
+    fn tiny_wav() -> Vec<u8> {
+        let data = vec![0u8; 48_000];
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((36 + data.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&48_000u32.to_le_bytes());
+        out.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend(data);
+        out
+    }
+
+    #[test]
+    fn replace_segment_queues_one_edit_and_validates() {
+        let runs = temp_runs("replace");
+        let mgr = test_manager(&runs, false);
+        let job = done_job("job-edit", &runs);
+        {
+            let mut st = mgr.state.lock().unwrap();
+            st.jobs.insert(job.id.clone(), job.clone());
+        }
+        let request = || ReplaceSegmentRequest {
+            start_seconds: 1.0,
+            end_seconds: 4.0,
+            ..Default::default()
+        };
+        assert!(mgr.replace_segment("missing", request()).is_err());
+        let mut bad = request();
+        bad.end_seconds = 0.5;
+        assert!(mgr.replace_segment("job-edit", bad).is_err());
+        let mut past = request();
+        past.end_seconds = 20.0;
+        assert!(mgr.replace_segment("job-edit", past).is_err());
+        let mut bad_fade = request();
+        bad_fade.repaint_wav_crossfade = Some(3.0);
+        assert!(mgr.replace_segment("job-edit", bad_fade).is_err());
+        let queued = mgr
+            .replace_segment("job-edit", request())
+            .expect("queue edit");
+        assert_eq!(queued.edit_state, "queued");
+        assert!(mgr.replace_segment("job-edit", request()).is_err());
+        {
+            let st = mgr.state.lock().unwrap();
+            assert_eq!(st.queue.len(), 1);
+            assert_eq!(st.jobs["job-edit"].state, STATE_COMPLETE);
+        }
+        mgr.cancel_job_mode("job-edit", "discard", None)
+            .expect("cancel queued edit");
+        {
+            let st = mgr.state.lock().unwrap();
+            assert!(st.queue.is_empty());
+            assert!(st.jobs["job-edit"].edit_state.is_empty());
+            assert_eq!(st.jobs["job-edit"].edit_error, "cancelled");
+        }
+        let _ = fs::remove_dir_all(&runs);
+    }
+
+    #[test]
+    fn undo_edit_restores_backup_and_marks_history() {
+        let runs = temp_runs("undo");
+        let mgr = test_manager(&runs, false);
+        let job = done_job("job-undo", &runs);
+        let job_dir = runs.join("jobs").join("job-undo");
+        let out = job_dir.join("output").join("001");
+        fs::write(out.join("song.wav"), tiny_wav()).unwrap();
+        let backup = job_dir.join("undo").join("edit-1");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("song.wav"), tiny_wav()).unwrap();
+        fs::write(backup.join("checkpoint.npz"), vec![9u8; 64]).unwrap();
+        fs::write(
+            job_dir.join("edits.json"),
+            serde_json::to_vec(&json!([{
+                "editId": "edit-1",
+                "engine": "flash-native-repaint",
+                "startSeconds": 1.0,
+                "endSeconds": 2.0,
+                "undone": false
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        {
+            let mut st = mgr.state.lock().unwrap();
+            st.jobs.insert(job.id.clone(), job);
+        }
+        assert!(mgr.undo_edit("job-undo").is_err() == false);
+        assert_eq!(
+            fs::read(job_dir.join("checkpoint.npz")).unwrap(),
+            vec![9u8; 64]
+        );
+        let updated = mgr.undo_edit("job-undo");
+        assert!(updated.is_err(), "second undo must have nothing left");
+        let history: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(job_dir.join("edits.json")).unwrap()).unwrap();
+        assert_eq!(history[0]["undone"], json!(true));
+        let st = mgr.state.lock().unwrap();
+        assert!(st.jobs["job-undo"].edits[0].undone);
+        assert!(st.jobs["job-undo"].edit_backup_bytes > 0);
+        let _ = fs::remove_dir_all(&runs);
+    }
+
+    #[test]
+    fn clean_checkpoint_frees_undo_backups() {
+        let runs = temp_runs("cleanundo");
+        let mgr = test_manager(&runs, false);
+        let job = done_job("job-cleanundo", &runs);
+        let job_dir = runs.join("jobs").join("job-cleanundo");
+        let backup = job_dir.join("undo").join("edit-1");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("song.wav"), tiny_wav()).unwrap();
+        fs::write(backup.join("checkpoint.npz"), vec![3u8; 32]).unwrap();
+        let backup_bytes = dir_size(&backup);
+        {
+            let mut st = mgr.state.lock().unwrap();
+            st.jobs.insert(job.id.clone(), job);
+        }
+        let freed = mgr.clean_checkpoint("job-cleanundo").expect("clean");
+        assert!(!backup.exists());
+        assert!(freed >= backup_bytes + 128);
+        let st = mgr.state.lock().unwrap();
+        let cleaned = &st.jobs["job-cleanundo"];
+        assert_eq!(cleaned.edit_backup_bytes, 0);
+        assert!(cleaned.edits.is_empty());
+        assert!(!cleaned.has_checkpoint);
+        let _ = fs::remove_dir_all(&runs);
+    }
+
+    #[test]
+    fn pending_edit_journal_restores_backup() {
+        let runs = temp_runs("journal");
+        let mgr = test_manager(&runs, false);
+        let job_dir = runs.join("jobs").join("job-crash");
+        let out = job_dir.join("output").join("001");
+        fs::create_dir_all(&out).unwrap();
+        let backup = job_dir.join("undo").join("edit-9");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("song.wav"), tiny_wav()).unwrap();
+        fs::write(backup.join("checkpoint.npz"), b"backup-checkpoint").unwrap();
+        let wav = out.join("song.wav");
+        let checkpoint = job_dir.join("checkpoint.npz");
+        fs::write(&wav, b"new-audio").unwrap();
+        fs::write(&checkpoint, b"new-checkpoint").unwrap();
+        let wav_tmp = job_dir.join("song.edit.1.wav");
+        fs::write(&wav_tmp, b"tmp").unwrap();
+        fs::write(
+            job_dir.join("edit.pending.json"),
+            serde_json::to_vec(&json!({
+                "backup": backup.to_string_lossy(),
+                "wav": wav.to_string_lossy(),
+                "checkpoint": checkpoint.to_string_lossy(),
+                "wavTmp": wav_tmp.to_string_lossy(),
+                "checkpointTmp": job_dir.join("checkpoint.edit.1.npz").to_string_lossy(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        mgr.reconcile_pending_edit(&job_dir);
+        assert_eq!(fs::read(&checkpoint).unwrap(), b"backup-checkpoint");
+        assert_eq!(fs::read(&wav).unwrap(), tiny_wav());
+        assert!(!wav_tmp.exists());
+        assert!(!job_dir.join("edit.pending.json").exists());
+        let _ = fs::remove_dir_all(&runs);
     }
 
     #[test]
