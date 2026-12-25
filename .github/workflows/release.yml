@@ -32,7 +32,7 @@ jobs:
       - name: Build
         run: cd frontend && trunk build --release
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: frontend-dist
           path: frontend/dist
@@ -89,7 +89,7 @@ jobs:
           Copy-Item README.md, LICENSE dist/kingbalance-studio/
           Compress-Archive -Path dist/kingbalance-studio -DestinationPath "kingbalance-studio-${{ matrix.name }}.zip"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: studio-${{ matrix.name }}
           path: |
